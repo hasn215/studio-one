@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: Hasn215.StudioOne
+PackageVersion: 3.6.0
+InstallerLocale: en-US
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+ReleaseDate: 2027-01-02
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/hasn215/studio-one/releases/download/v3.6.0/Studio-One-Setup.exe
+    InstallerSha256: 74195559CE18B50D4F56160BC867DB7A93F080C718085802E04FEDCEFC8DF9E6
+ManifestType: installer
+ManifestVersion: 1.6.0
