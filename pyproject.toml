@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "studio-one"
-version = "3.7.1"
-description = "Studio One — Anti-UNSTABLE Strict CBR Broadcaster, Upload Speed & Ingest Optimizer, Auto-Reconnect, DXGI 240 FPS GPU Recorder, Chromium Browser Source, 3-Track Audio, 27-Voice STFT Changer & 30 Real Sounds"
+version = "4.0.0"
+description = "Studio One v4 — User-Installable Plugin SDK, Live Kick/Twitch Chat & Game HUD, Simultaneous Dual 16:9 + 9:16 Vertical Canvas, Broadcast AI Noise Suppression, Auto-Ducking, 5 Animated Stream Packs, Multi-Action Macros, Clips Montage/Captions, Arabic RTL & Kick/Twitch Anti-UNSTABLE Broadcaster"
 requires-python = ">=3.10"
 dependencies = [
     "PyQt6>=6.6.0",

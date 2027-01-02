@@ -6,16 +6,35 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 import cv2
+import numpy as np
 import psutil
 
 from pyobs.core.compressor import compress_video, probe_video_info
 from pyobs.core.output import _no_window_kwargs, find_ffmpeg
+
+
+def probe_video_duration(video_path: str) -> float:
+    """Return video duration in seconds via ffprobe/OpenCV fallback."""
+    try:
+        info = probe_video_info(video_path)
+        if info.duration_sec > 0:
+            return float(info.duration_sec)
+    except Exception:
+        pass
+    cap = cv2.VideoCapture(video_path)
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        frames = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+        return float(frames / fps) if fps > 0 and frames > 0 else 0.0
+    finally:
+        cap.release()
 
 
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".flv", ".webm")
@@ -568,3 +587,207 @@ def export_vertical_clip(
     if res.returncode != 0 or not os.path.isfile(out_path):
         raise RuntimeError(res.stderr.strip() or "Vertical 9:16 export failed")
     return out_path
+
+
+def create_montage(
+    clip_paths: List[str],
+    out_path: Optional[str] = None,
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 30,
+    music_path: Optional[str] = None,
+) -> str:
+    """Stitch 2+ clips into a single highlight montage MP4 (handles mixed resolutions & optional music)."""
+    from pyobs.core.output import _no_window_kwargs, find_ffmpeg
+
+    ffmpeg_bin = find_ffmpeg()
+    if not ffmpeg_bin:
+        raise RuntimeError("FFmpeg not found.")
+    valid = [p for p in clip_paths if p and os.path.isfile(p)]
+    if len(valid) < 2:
+        raise ValueError("Select at least 2 clips to build a montage.")
+
+    if out_path is None:
+        parent = Path(valid[0]).parent
+        out_path = str(parent / f"montage_{int(time.time())}.mp4")
+
+    w = max(320, int(width) - (int(width) % 2))
+    h = max(180, int(height) - (int(height) % 2))
+    cmd: List[str] = [ffmpeg_bin, "-y", "-v", "error"]
+    for p in valid:
+        cmd += ["-i", p]
+
+    has_music = bool(music_path and os.path.isfile(music_path))
+    if has_music:
+        cmd += ["-stream_loop", "-1", "-i", str(music_path)]
+
+    fc_parts: List[str] = []
+    concat_in: List[str] = []
+    for idx in range(len(valid)):
+        fc_parts.append(
+            f"[{idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps={fps},setsar=1,format=yuv420p[v{idx}]"
+        )
+        fc_parts.append(
+            f"[{idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{idx}]"
+        )
+        concat_in.append(f"[v{idx}][a{idx}]")
+
+    fc_parts.append(f"{''.join(concat_in)}concat=n={len(valid)}:v=1:a=1[vcat][acat]")
+    if has_music:
+        m_idx = len(valid)
+        fc_parts.append(f"[{m_idx}:a]volume=0.22[bgmus];[acat][bgmus]amix=inputs=2:duration=first[aout]")
+        a_map = "[aout]"
+    else:
+        a_map = "[acat]"
+
+    cmd += [
+        "-filter_complex", ";".join(fc_parts),
+        "-map", "[vcat]", "-map", a_map,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "160k",
+        "-movflags", "+faststart",
+        out_path,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300, **_no_window_kwargs())
+    if res.returncode != 0 or not os.path.isfile(out_path):
+        raise RuntimeError(res.stderr.strip() or "Montage export failed")
+    return out_path
+
+
+def _render_caption_png(
+    text: str, width: int, height: int, accent_hex: str = "#53fc18", position: str = "bottom"
+) -> np.ndarray:
+    """Render a crisp transparent BGRA caption banner (works everywhere without FFmpeg drawtext fonts)."""
+    canvas = np.zeros((height, width, 4), dtype=np.uint8)
+    clean = (text or "").strip().upper()[:64]
+    if not clean:
+        return canvas
+    hx = accent_hex.lstrip("#")
+    if len(hx) == 6:
+        acc_bgr = (int(hx[4:6], 16), int(hx[2:4], 16), int(hx[0:2], 16))
+    else:
+        acc_bgr = (24, 252, 83)
+
+    font = cv2.FONT_HERSHEY_DUPLEX
+    scale = max(0.8, min(2.2, width / 620.0))
+    thick = max(2, int(round(scale * 2.2)))
+    (tw, th), _ = cv2.getTextSize(clean, font, scale, thick)
+    while tw > width - 64 and scale > 0.45:
+        scale *= 0.88
+        (tw, th), _ = cv2.getTextSize(clean, font, scale, thick)
+
+    pad_x, pad_y = 26, 18
+    bx1 = max(12, (width - tw) // 2 - pad_x)
+    bx2 = min(width - 12, (width + tw) // 2 + pad_x)
+    if position == "top":
+        by1 = max(24, int(height * 0.08))
+    elif position == "center":
+        by1 = max(24, (height - th) // 2 - pad_y)
+    else:
+        by1 = max(24, int(height * 0.80) - th - pad_y)
+    by2 = min(height - 16, by1 + th + pad_y * 2)
+
+    cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (14, 18, 28, 218), -1)
+    cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (*acc_bgr, 255), 3)
+    tx = (bx1 + bx2 - tw) // 2
+    ty = by1 + pad_y + th
+    # Black drop outline + crisp white text
+    cv2.putText(canvas, clean, (tx + 2, ty + 2), font, scale, (0, 0, 0, 255), thick + 2, cv2.LINE_AA)
+    cv2.putText(canvas, clean, (tx, ty), font, scale, (255, 255, 255, 255), thick, cv2.LINE_AA)
+    return canvas
+
+
+def burn_clip_caption(
+    input_path: str,
+    caption_text: str,
+    out_path: Optional[str] = None,
+    accent_hex: str = "#53fc18",
+    position: str = "bottom",
+) -> str:
+    """Burn a stylized TikTok / Shorts caption banner onto any clip via PNG overlay."""
+    import tempfile
+    from pyobs.core.output import _no_window_kwargs, find_ffmpeg
+
+    ffmpeg_bin = find_ffmpeg()
+    if not ffmpeg_bin:
+        raise RuntimeError("FFmpeg not found.")
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(input_path)
+
+    cap = cv2.VideoCapture(input_path)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1280)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 720)
+    cap.release()
+
+    src = Path(input_path)
+    if out_path is None:
+        out_path = str(src.with_name(f"{src.stem}_captioned.mp4"))
+
+    overlay_bgra = _render_caption_png(caption_text, w, h, accent_hex=accent_hex, position=position)
+    tmp_png = os.path.join(tempfile.gettempdir(), f"s1_cap_{os.getpid()}_{int(time.time() * 1000)}.png")
+    try:
+        cv2.imwrite(tmp_png, overlay_bgra)
+        cmd = [
+            ffmpeg_bin, "-y", "-v", "error",
+            "-i", str(src),
+            "-i", tmp_png,
+            "-filter_complex", "[0:v][1:v]overlay=0:0[vout]",
+            "-map", "[vout]", "-map", "0:a:0?",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            out_path,
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **_no_window_kwargs())
+        if res.returncode != 0 or not os.path.isfile(out_path):
+            raise RuntimeError(res.stderr.strip() or "Caption burn-in failed")
+        return out_path
+    finally:
+        if os.path.isfile(tmp_png):
+            try:
+                os.remove(tmp_png)
+            except OSError:
+                pass
+
+
+def export_thumbnail_with_title(
+    input_path: str,
+    timestamp_sec: float = 0.0,
+    title: str = "",
+    out_path: Optional[str] = None,
+    accent_hex: str = "#53fc18",
+) -> str:
+    """Extract a crisp PNG YouTube/Kick thumbnail from a clip with optional bold stylized title."""
+    if not os.path.isfile(input_path):
+        raise FileNotFoundError(input_path)
+    cap = cv2.VideoCapture(input_path)
+    try:
+        if timestamp_sec > 0:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(timestamp_sec) * 1000.0)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+        if not ok or frame is None:
+            raise RuntimeError("Could not read video frame for thumbnail.")
+    finally:
+        cap.release()
+
+    if title.strip():
+        h, w = frame.shape[:2]
+        ov = _render_caption_png(title, w, h, accent_hex=accent_hex, position="bottom")
+        alpha = (ov[:, :, 3:4].astype(np.float32)) / 255.0
+        blended = frame.astype(np.float32) * (1.0 - alpha) + ov[:, :, :3].astype(np.float32) * alpha
+        frame = np.clip(blended, 0, 255).astype(np.uint8)
+
+    src = Path(input_path)
+    if out_path is None:
+        out_path = str(src.with_name(f"{src.stem}_thumb.png"))
+    ok_enc, buf = cv2.imencode(".png", frame)
+    if not ok_enc:
+        raise RuntimeError("PNG encode failed")
+    with open(out_path, "wb") as f:
+        f.write(buf.tobytes())
+    return out_path
+

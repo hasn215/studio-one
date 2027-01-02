@@ -61,6 +61,8 @@ SOURCE_CATALOG: List[Tuple[SourceType, str, str]] = [
     (SourceType.SCREEN, "Display Capture (DXGI GPU / 240Hz)", "Ultra-fast Windows DXGI GPU Desktop Duplication & sharp scaling"),
     (SourceType.WEBCAM, "Video Capture Device (Webcam)", "Capture from a connected camera"),
     (SourceType.BROWSER, "Browser Source (Alerts, Chat & Widgets)", "Live Chromium overlay for StreamElements, Streamlabs, chat & custom HTML"),
+    (SourceType.CHAT, "Live Chat Box (Kick & Twitch)", "Built-in transparent on-screen Kick/Twitch live chat with badges & custom colors"),
+    (SourceType.INPUT_OVERLAY, "Keyboard & Mouse Input HUD", "Live WASD + Space + Shift + Ctrl + Mouse click overlay for gamers"),
     (SourceType.IMAGE, "Image", "PNG, JPG, WEBP overlay or background with alpha"),
     (SourceType.TEXT, "Text Overlay", "Styled lower-thirds, titles, and banners"),
     (SourceType.TIMER, "Countdown Timer / Clock / Stopwatch", "Live stream countdown, wall clock, or speedrun timer"),

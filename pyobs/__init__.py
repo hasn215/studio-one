@@ -1,4 +1,4 @@
 """Studio One — User-Friendly Game Recorder, Clips Studio, Voice Changer & Broadcaster."""
 
-__version__ = "3.7.1"
+__version__ = "4.0.0"
 __app_name__ = "Studio One"

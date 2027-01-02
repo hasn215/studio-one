@@ -274,6 +274,14 @@ class ClipTrimmerWidget(QWidget):
         self.btn_shorts.setToolTip("Export trimmed clip as 1080x1920 vertical TikTok / YouTube Shorts MP4")
         self.btn_shorts.clicked.connect(self._export_shorts)
 
+        self.btn_caption = QPushButton("💬  Caption")
+        self.btn_caption.setToolTip("Burn a bold TikTok / Shorts caption banner onto this clip")
+        self.btn_caption.clicked.connect(self._burn_caption)
+
+        self.btn_thumb = QPushButton("🖼️  Thumb")
+        self.btn_thumb.setToolTip("Export current frame as a crisp YouTube / Kick PNG thumbnail")
+        self.btn_thumb.clicked.connect(self._export_thumb)
+
         self.btn_save = QPushButton("Save clip")
         self.btn_save.setObjectName("accentActionBtn")
         self.btn_save.clicked.connect(self._save_trimmed)
@@ -282,6 +290,8 @@ class ClipTrimmerWidget(QWidget):
         foot.addWidget(self.btn_hype)
         foot.addWidget(tip, 1)
         foot.addWidget(self.btn_back)
+        foot.addWidget(self.btn_thumb)
+        foot.addWidget(self.btn_caption)
         foot.addWidget(self.btn_shorts)
         foot.addWidget(self.btn_save)
         root.addLayout(foot)
@@ -592,6 +602,73 @@ class ClipTrimmerWidget(QWidget):
         worker.finished.connect(_on_done)
         worker.start()
 
+    def _burn_caption(self) -> None:
+        if not self._path:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        from pyobs.core.clips import burn_clip_caption
+
+        txt, ok = QInputDialog.getText(
+            self,
+            "Burn TikTok / Shorts Caption",
+            "Bold headline banner to burn onto this clip:",
+            text="INSANE CLUTCH!",
+        )
+        if not ok or not txt.strip():
+            return
+        self.btn_caption.setEnabled(False)
+        self.btn_caption.setText("⏳ Captioning...")
+        src_path = self._path
+
+        class _CapWorker(QThread):
+            done = pyqtSignal(str)
+            failed = pyqtSignal(str)
+
+            def run(self_inner) -> None:
+                try:
+                    self_inner.done.emit(burn_clip_caption(src_path, txt.strip()))
+                except Exception as exc:
+                    self_inner.failed.emit(str(exc))
+
+        w = _CapWorker(self)
+        self._cap_worker = w
+
+        def _ok(out: str) -> None:
+            self.btn_caption.setEnabled(True)
+            self.btn_caption.setText("💬  Caption")
+            self.clip_saved.emit(out)
+
+        def _err(e: str) -> None:
+            self.btn_caption.setEnabled(True)
+            self.btn_caption.setText("💬  Caption")
+            QMessageBox.critical(self, "Caption Error", e)
+
+        w.done.connect(_ok)
+        w.failed.connect(_err)
+        w.finished.connect(w.deleteLater)
+        w.start()
+
+    def _export_thumb(self) -> None:
+        if not self._path:
+            return
+        from PyQt6.QtWidgets import QInputDialog
+        from pyobs.core.clips import export_thumbnail_with_title
+
+        title, ok = QInputDialog.getText(
+            self,
+            "Export YouTube / Kick Thumbnail",
+            "Optional headline title (leave blank for clean frame):",
+            text="",
+        )
+        if not ok:
+            return
+        try:
+            out = export_thumbnail_with_title(self._path, timestamp_sec=self._cur_sec, title=title.strip())
+            self.clip_saved.emit(out)
+            QMessageBox.information(self, "Thumbnail Exported", f"Saved crisp PNG thumbnail:\n{out}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Thumbnail Error", str(exc))
+
     def _go_back(self) -> None:
         self._stop_playback()
         self._seek_timer.stop()
@@ -611,7 +688,7 @@ class ClipTrimmerWidget(QWidget):
 
 
 class ClipsGalleryPage(QWidget):
-    """Crust-style visual Clips gallery with inline lossless Trimmer, right-click menu & 1-click Copy for Discord."""
+    """Crust-style visual Clips gallery with inline lossless Trimmer, Auto-Montage, right-click menu & 1-click Copy for Discord."""
 
     status_message = pyqtSignal(str)
     compress_requested = pyqtSignal(str)
@@ -663,6 +740,10 @@ class ClipsGalleryPage(QWidget):
         sub = QHBoxLayout()
         self.count_lbl = QLabel("0 clips  •  Right-click any clip for quick actions")
         self.count_lbl.setStyleSheet("color: #8e99b3;")
+        self.btn_montage = QPushButton("🎞️ Make Auto-Montage")
+        self.btn_montage.setObjectName("accentActionBtn")
+        self.btn_montage.setVisible(False)
+        self.btn_montage.clicked.connect(self._make_montage_selected)
         self.btn_batch_del = QPushButton("🗑 Delete selected")
         self.btn_batch_del.setVisible(False)
         self.btn_batch_del.clicked.connect(self._delete_selected)
@@ -671,6 +752,7 @@ class ClipsGalleryPage(QWidget):
         self.btn_select.clicked.connect(self._toggle_select_mode)
         sub.addWidget(self.count_lbl)
         sub.addStretch(1)
+        sub.addWidget(self.btn_montage)
         sub.addWidget(self.btn_batch_del)
         sub.addWidget(self.btn_select)
         g_lay.addLayout(sub)
@@ -951,6 +1033,7 @@ class ClipsGalleryPage(QWidget):
         self._selected_paths.clear()
         self.btn_select.setText("Cancel" if self._select_mode else "Select")
         self.btn_batch_del.setVisible(self._select_mode)
+        self.btn_montage.setVisible(self._select_mode)
         self.refresh()
 
     def _toggle_select_item(self, path: str, checked: bool) -> None:
@@ -958,6 +1041,46 @@ class ClipsGalleryPage(QWidget):
             self._selected_paths.add(path)
         else:
             self._selected_paths.discard(path)
+
+    def _make_montage_selected(self) -> None:
+        clips = sorted(self._selected_paths)
+        if len(clips) < 2:
+            QMessageBox.information(self, "Auto-Montage", "Select at least 2 clips to stitch into a highlight montage.")
+            return
+        from pyobs.core.clips import create_montage
+
+        self.btn_montage.setEnabled(False)
+        self.btn_montage.setText("⏳ Stitching Montage...")
+        self.status_message.emit(f"Stitching {len(clips)} clips into highlight montage...")
+
+        class _MontageWorker(QThread):
+            done = pyqtSignal(str)
+            failed = pyqtSignal(str)
+
+            def run(self_inner) -> None:
+                try:
+                    self_inner.done.emit(create_montage(clips))
+                except Exception as exc:
+                    self_inner.failed.emit(str(exc))
+
+        w = _MontageWorker(self)
+        self._montage_worker = w
+
+        def _ok(out: str) -> None:
+            self.btn_montage.setEnabled(True)
+            self.btn_montage.setText("🎞️ Make Auto-Montage")
+            self.status_message.emit(f"🎞️ Montage ready: {os.path.basename(out)}")
+            self._toggle_select_mode()
+
+        def _err(e: str) -> None:
+            self.btn_montage.setEnabled(True)
+            self.btn_montage.setText("🎞️ Make Auto-Montage")
+            QMessageBox.critical(self, "Montage Error", e)
+
+        w.done.connect(_ok)
+        w.failed.connect(_err)
+        w.finished.connect(w.deleteLater)
+        w.start()
 
     def _delete_selected(self) -> None:
         for p in list(self._selected_paths):

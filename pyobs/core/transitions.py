@@ -105,5 +105,45 @@ def blend_transition(
         canvas[oy : oy + nh, ox : ox + nw] = scaled_to
         return cv2.addWeighted(from_bgr, 1.0 - e, canvas, e, 0.0)
 
+    if transition_type in (
+        TransitionType.STINGER_KICK.value,
+        TransitionType.STINGER_CYBER.value,
+        TransitionType.STINGER_GOLD.value,
+    ):
+        # High-energy diagonal motion stinger sweep with bright core + dark trail
+        palette = {
+            TransitionType.STINGER_KICK.value: ((24, 252, 83), (12, 24, 16)),    # BGR Kick Acid Green
+            TransitionType.STINGER_CYBER.value: ((255, 210, 40), (38, 12, 48)),  # BGR Cyber Neon Cyan/Purple
+            TransitionType.STINGER_GOLD.value: ((36, 195, 252), (18, 22, 32)),   # BGR Esports Gold
+        }
+        accent_bgr, dark_bgr = palette[transition_type]
+        # Switch underlying scene cleanly right when the stinger bar covers the center (p == 0.5)
+        out = from_bgr.copy() if p < 0.5 else to_bgr.copy()
+        bar_w = max(48, int(w * 0.34))
+        slant = int(w * 0.14)
+        cx = int(round((w + bar_w + slant * 2) * e)) - bar_w // 2 - slant
+        pts_dark = np.array(
+            [
+                [cx - bar_w // 2, 0],
+                [cx + bar_w // 2, 0],
+                [cx + bar_w // 2 - slant, h],
+                [cx - bar_w // 2 - slant, h],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(out, pts_dark, dark_bgr, cv2.LINE_AA)
+        edge_w = max(12, bar_w // 6)
+        pts_glow = np.array(
+            [
+                [cx + bar_w // 2 - edge_w, 0],
+                [cx + bar_w // 2 + edge_w // 2, 0],
+                [cx + bar_w // 2 + edge_w // 2 - slant, h],
+                [cx + bar_w // 2 - edge_w - slant, h],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(out, pts_glow, accent_bgr, cv2.LINE_AA)
+        return out
+
     # Default fallback: crossfade
     return cv2.addWeighted(from_bgr, 1.0 - e, to_bgr, e, 0.0)

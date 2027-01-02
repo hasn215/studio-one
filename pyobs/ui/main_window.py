@@ -102,6 +102,9 @@ TRANSITION_LABELS = [
     ("Wipe Right", TransitionType.WIPE_RIGHT.value),
     ("Dip to Black", TransitionType.DIP_TO_BLACK.value),
     ("Zoom", TransitionType.ZOOM.value),
+    ("🟢 Stinger: Kick Green", TransitionType.STINGER_KICK.value),
+    ("⚡ Stinger: Cyber Neon", TransitionType.STINGER_CYBER.value),
+    ("🏆 Stinger: Esports Gold", TransitionType.STINGER_GOLD.value),
 ]
 
 
@@ -167,6 +170,8 @@ class _SourceRowWidget(QWidget):
             SourceType.TICKER.value: "📰",
             SourceType.SLIDESHOW.value: "🎞",
             SourceType.BROWSER.value: "🌐",
+            SourceType.CHAT.value: "💬",
+            SourceType.INPUT_OVERLAY.value: "⌨",
         }
         icon_lbl = QLabel(type_icons.get(source.source_type, "•"))
         icon_lbl.setFixedWidth(18)
@@ -209,12 +214,19 @@ class MainWindow(QMainWindow):
 
     _remote_action_sig = pyqtSignal(str, dict)
     _global_hotkey_sig = pyqtSignal(str)
+    _plugin_notify_sig = pyqtSignal(str)
 
     def __init__(self, project: Optional[StudioProject] = None, auto_start_engines: bool = True):
         super().__init__()
         self.project = project or load_project()
         if not self.project.recording.output_dir:
             self.project.recording.output_dir = default_recordings_dir()
+
+        from pyobs.core.live_chat import get_live_chat_bus
+        from pyobs.core.macros import MacroEngine
+        from pyobs.core.plugin_system import PluginManager
+        from pyobs.core.vertical_engine import DualVerticalOutput
+        from pyobs.ui.game_hud import GameHUDOverlay
 
         self.compositor = SceneCompositor(self.project)
         self.mixer = AudioMixer(
@@ -223,7 +235,28 @@ class MainWindow(QMainWindow):
             num_channels=self.project.audio.channels,
             voice_changer=self.project.voice_changer,
         )
+        self.mixer.auto_ducking_enabled = bool(self.project.audio.auto_ducking_enabled)
+        self.mixer.auto_ducking_db = float(self.project.audio.auto_ducking_db)
+
+        self.plugin_manager = PluginManager(enabled_map=self.project.enabled_plugins)
+        self.compositor.plugin_manager = self.plugin_manager
+        self.mixer.plugin_manager = self.plugin_manager
+        self._plugin_notify_sig.connect(self._set_status)
+        self.plugin_manager.add_notify_callback(lambda msg: self._plugin_notify_sig.emit(msg))
+        self.plugin_manager.set_host_callback("play_sound", self._play_sound_by_key)
+        self.plugin_manager.set_host_callback("switch_scene", self._switch_scene_by_name)
+        self.plugin_manager.set_host_callback("save_replay", lambda: self._remote_action_sig.emit("save_replay", {}))
+
+        self.chat_manager = get_live_chat_bus()
+        self._chat_sfx_last: Dict[str, float] = {}
+        self.chat_manager.add_listener(self._on_chat_message_received)
+        self.game_hud = GameHUDOverlay(opacity=self.project.chat.hud_opacity)
+
         self.outputs = OutputManager(self.compositor, self.mixer)
+        self.vertical_output = DualVerticalOutput(self.compositor, self.mixer)
+        self.macro_engine = MacroEngine(
+            lambda act, param: self._remote_action_sig.emit("macro_step", {"step_action": act, "param": param})
+        )
         self.replay_buffer = ReplayBuffer(
             self.compositor, self.mixer, duration_sec=self.project.recording.replay_buffer_seconds
         )
@@ -243,6 +276,7 @@ class MainWindow(QMainWindow):
         self._pending_update = None
         self._auto_replay_started_by_watcher: bool = False
         self._last_detected_game: str = ""
+        self._last_switcher_game_state: Optional[bool] = None
 
         from pyobs.core.global_hotkeys import GlobalHotkeyManager
         from pyobs.ui.toast import FloatingToastOverlay
@@ -268,6 +302,8 @@ class MainWindow(QMainWindow):
         self._refresh_all_ui()
         self._apply_studio_mode_layout()
         self._update_voice_pill()
+        if getattr(self.project, "language", "en") != "en":
+            self._apply_language(self.project.language)
 
         self._game_watch_timer = QTimer(self)
         self._game_watch_timer.timeout.connect(self._poll_auto_game_replay)
@@ -339,6 +375,7 @@ class MainWindow(QMainWindow):
             ("🎚   Recording", 4),
             ("⌨   Hotkeys", 5),
             ("⚙   Settings", 6),
+            ("🧩   Plugins && Packs", 7),
         ]
         self._nav_buttons: List[QPushButton] = []
         for label, idx in nav_items:
@@ -363,7 +400,7 @@ class MainWindow(QMainWindow):
 
         self.btn_voice_pill = QPushButton("🎙 Voice FX: Off")
         self.btn_voice_pill.setObjectName("voicePillOff")
-        self.btn_voice_pill.setToolTip("Left-click to toggle ON/OFF • Right-click to pick any of the 12 voices")
+        self.btn_voice_pill.setToolTip("Left-click to toggle ON/OFF • Right-click to pick any of the 27 voices")
         self.btn_voice_pill.clicked.connect(self.toggle_voice_changer)
         self.btn_voice_pill.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.btn_voice_pill.customContextMenuRequested.connect(self._show_voice_pill_menu)
@@ -425,6 +462,7 @@ class MainWindow(QMainWindow):
 
         self.settings_page = AppSettingsPage(self.project)
         self.settings_page.theme_changed.connect(self._apply_theme)
+        self.settings_page.language_changed.connect(self._apply_language)
         self.settings_page.settings_changed.connect(self._refresh_all_ui)
         self.settings_page.status_message.connect(self._set_status)
         self.settings_page.open_advanced_stream_requested.connect(lambda: self._open_settings(0))
@@ -432,6 +470,21 @@ class MainWindow(QMainWindow):
         self.theme_combo = self.settings_page.theme_combo
         self.stats_panel = self.settings_page.stats_panel
         self.pages.addWidget(self.settings_page)
+
+        from pyobs.ui.plugins_page import PluginsHubPage
+
+        self.plugins_page = PluginsHubPage(self.project, self.plugin_manager, self.chat_manager)
+        self.plugins_page.status_message.connect(self._set_status)
+        self.plugins_page.plugins_changed.connect(lambda: save_project(self.project))
+        self.plugins_page.stream_pack_requested.connect(self._install_stream_pack)
+        self.plugins_page.macro_triggered.connect(self._run_macro_by_id)
+        self.plugins_page.game_hud_toggled.connect(self._toggle_game_hud)
+        self.plugins_page.add_chat_layer_requested.connect(lambda: self._add_quick_overlay(SourceType.CHAT))
+        self.plugins_page.add_input_layer_requested.connect(lambda: self._add_quick_overlay(SourceType.INPUT_OVERLAY))
+        self.plugins_page.vertical_record_toggled.connect(self._toggle_vertical_record)
+        self.plugins_page.vertical_stream_toggled.connect(self._toggle_vertical_stream)
+        self.plugins_page.studio_pack_imported.connect(self._import_studio_pack)
+        self.pages.addWidget(self.plugins_page)
 
         right_lay.addWidget(self.pages, 1)
 
@@ -945,25 +998,37 @@ class MainWindow(QMainWindow):
             self._show_toast(toast_msg, accent_color=color)
 
     def _poll_auto_game_replay(self) -> None:
-        if not bool(getattr(self.project.recording, "auto_replay_on_game", False)):
+        want_replay = bool(getattr(self.project.recording, "auto_replay_on_game", False))
+        sw_cfg = getattr(self.project, "auto_switcher", None)
+        want_switch = bool(sw_cfg and sw_cfg.enabled)
+        if not want_replay and not want_switch:
             return
         from pyobs.core.clips import detect_active_game
 
         game = detect_active_game()
-        if game:
-            if not self.replay_buffer.is_active:
-                self.replay_buffer.duration_sec = self.project.recording.replay_buffer_seconds
-                self.replay_buffer.start(self.project.video)
-                self._auto_replay_started_by_watcher = True
-                self._last_detected_game = game
+        if want_replay:
+            if game:
+                if not self.replay_buffer.is_active:
+                    self.replay_buffer.duration_sec = self.project.recording.replay_buffer_seconds
+                    self.replay_buffer.start(self.project.video)
+                    self._auto_replay_started_by_watcher = True
+                    self._last_detected_game = game
+                    self._update_output_buttons()
+                    self._set_status(f"Auto-Replay ON for {game}")
+                    self._show_toast(f"🎮  {game} detected — Replay Buffer ON", accent_color="#22c55e")
+            elif self._auto_replay_started_by_watcher and self.replay_buffer.is_active:
+                self.replay_buffer.stop()
+                self._auto_replay_started_by_watcher = False
                 self._update_output_buttons()
-                self._set_status(f"Auto-Replay ON for {game}")
-                self._show_toast(f"🎮  {game} detected — Replay Buffer ON", accent_color="#22c55e")
-        elif self._auto_replay_started_by_watcher and self.replay_buffer.is_active:
-            self.replay_buffer.stop()
-            self._auto_replay_started_by_watcher = False
-            self._update_output_buttons()
-            self._set_status(f"Auto-Replay paused ({self._last_detected_game or 'Game'} closed)")
+                self._set_status(f"Auto-Replay paused ({self._last_detected_game or 'Game'} closed)")
+
+        if want_switch and sw_cfg is not None:
+            is_in_game = bool(game)
+            if is_in_game != self._last_switcher_game_state:
+                self._last_switcher_game_state = is_in_game
+                target_name = sw_cfg.game_scene_name if is_in_game else sw_cfg.idle_scene_name
+                if target_name and self._switch_scene_by_name(target_name):
+                    self._show_toast(f"🎬  Auto-switched → {target_name}", accent_color="#53fc18")
 
     def _push_undo_state(self) -> None:
         snap = {
@@ -1668,6 +1733,7 @@ class MainWindow(QMainWindow):
             def _done(archived: str) -> None:
                 self.btn_stream.setEnabled(True)
                 self._update_output_buttons()
+                self.plugin_manager.emit_stream_stop()
                 self._set_status("Stream ended")
                 if archived and self.project.recording.prompt_compress_on_finish and os.path.isfile(archived):
                     self.open_compressor_dialog(archived, title="Stream Saved — Compress for Discord or Keep Normal")
@@ -1699,6 +1765,15 @@ class MainWindow(QMainWindow):
             )
             self._update_output_buttons()
             sw, sh, sfps = self.project.stream.resolved_resolution_fps(self.project.video)
+            self.plugin_manager.emit_stream_start(
+                {
+                    "service": self.project.stream.service,
+                    "resolution": f"{sw}x{sh}",
+                    "fps": sfps,
+                    "bitrate_kbps": self.project.stream.video_bitrate_kbps,
+                    "destinations": len(urls),
+                }
+            )
             bw_tag = " [BANDWIDTH TEST]" if self.project.stream.bandwidth_test_mode else ""
             rc_lbl = (self.project.stream.rate_control or "cbr").upper()
             self._set_status(
@@ -1734,6 +1809,18 @@ class MainWindow(QMainWindow):
             self.outputs.last_recording_path = saved
             self._play_chime()
             self._set_status(f"⏪ Replay saved: {os.path.basename(saved)} (check Clips tab or press Ctrl+F7 for Discord!)")
+            if self.project.vertical_dual.auto_vertical_replay and os.path.isfile(saved):
+                from pyobs.core.clips import export_vertical_shorts, probe_video_duration
+
+                def _vert_job() -> str:
+                    dur = max(1.0, probe_video_duration(saved))
+                    return export_vertical_shorts(saved, 0.0, dur)
+
+                self._run_bg_task(
+                    _vert_job,
+                    lambda vp: self._set_status(f"📱 Auto 9:16 Vertical Replay ready: {os.path.basename(vp)}"),
+                    lambda _e: None,
+                )
 
         def _err(msg: str) -> None:
             self.btn_replay.setEnabled(True)
@@ -1907,12 +1994,19 @@ class MainWindow(QMainWindow):
 
     def _build_remote_state(self) -> Dict[str, Any]:
         vc = self.project.voice_changer
+        tel = self.outputs.get_stream_telemetry()
         return {
             "is_recording": self.outputs.is_recording,
             "is_streaming": self.outputs.is_streaming,
+            "stream_health": tel["health"],
+            "stream_bitrate_kbps": tel["bitrate_kbps"],
+            "is_vertical_active": self.vertical_output.is_recording or self.vertical_output.is_streaming,
+            "game_hud_visible": self.game_hud.isVisible(),
             "scenes": [{"id": s.id, "name": s.name, "active": s.id == self.project.active_program_scene_id} for s in self.project.scenes],
+            "macros": [{"id": m.id, "name": m.name, "emoji": m.emoji, "color": m.color} for m in self.project.macros],
             "voices": [{"id": pid, "short": lbl.split(" ")[0], "emoji": em, "active": (vc.enabled and vc.preset == pid) or (not vc.enabled and pid == "normal")} for pid, lbl, em, _d, _p in VOICE_PRESETS[:9]],
             "pads": [{"id": p.id, "name": p.name, "color": p.color} for p in self.project.soundboard],
+            "chat_messages": [m.to_dict() for m in self.chat_manager.get_recent_messages(15)],
         }
 
     def _handle_remote_action(self, action: str, data: Dict[str, Any]) -> None:
@@ -1928,10 +2022,21 @@ class MainWindow(QMainWindow):
             self.trigger_studio_transition()
         elif action == "toggle_mute_all":
             self.audio_mixer_widget.toggle_mute_all()
+        elif action == "toggle_vertical_dual":
+            self._toggle_vertical_record()
+        elif action == "toggle_game_hud":
+            self._toggle_game_hud(not self.game_hud.isVisible())
+        elif action == "run_macro":
+            self._run_macro_by_id(str(data.get("id", "")))
+        elif action == "macro_step":
+            self._dispatch_macro_action(str(data.get("step_action", "")), str(data.get("param", "")))
         elif action == "select_scene":
             sid = str(data.get("id", ""))
             if sid:
                 self.compositor.trigger_transition(sid)
+                sc = self.project.get_scene(sid)
+                if sc is not None:
+                    self.plugin_manager.emit_scene_change(sc.name)
                 self._refresh_all_ui()
         elif action == "set_voice":
             preset = str(data.get("preset", "normal"))
@@ -1944,6 +2049,189 @@ class MainWindow(QMainWindow):
             pad = next((p for p in self.project.soundboard if p.id == pid), None)
             if pad:
                 self.mixer.trigger_soundpad(pad)
+
+    # ------------------------------------------------------------------
+    # Studio One v4.0.0 Features (Plugins, Chat, Packs, Macros, 9:16, i18n)
+    # ------------------------------------------------------------------
+    def _play_sound_by_key(self, name_or_sfx: str) -> bool:
+        key = (name_or_sfx or "").strip().lower()
+        for pad in self.project.soundboard:
+            if (pad.builtin_sfx or "").lower() == key or pad.name.lower() == key:
+                self.mixer.trigger_soundpad(pad)
+                return True
+        return False
+
+    def _switch_scene_by_name(self, name: str) -> bool:
+        low = (name or "").strip().lower()
+        for sc in self.project.scenes:
+            if sc.name.lower() == low or low in sc.name.lower():
+                if sc.id != self.project.active_program_scene_id:
+                    self.compositor.trigger_transition(sc.id)
+                    self.plugin_manager.emit_scene_change(sc.name)
+                    self._refresh_all_ui()
+                return True
+        return False
+
+    def _on_chat_message_received(self, msg) -> None:
+        self.plugin_manager.emit_chat_message(msg.to_dict())
+        if not self.project.chat.chat_sound_triggers:
+            return
+        txt = (msg.text or "").strip().lower()
+        if not txt.startswith("!"):
+            return
+        cmd = txt.split()[0]
+        cmd_map = {
+            "!horn": "airhorn", "!airhorn": "airhorn",
+            "!clap": "applause", "!applause": "applause",
+            "!bruh": "sad_trombone", "!laugh": "crowd_laugh",
+            "!gg": "victory", "!boom": "explosion",
+        }
+        sfx = cmd_map.get(cmd)
+        if not sfx:
+            return
+        now = time.perf_counter()
+        cd = max(1, int(self.project.chat.trigger_cooldown_sec))
+        if now - self._chat_sfx_last.get(cmd, 0.0) >= cd:
+            self._chat_sfx_last[cmd] = now
+            self._play_sound_by_key(sfx)
+
+    def _install_stream_pack(self, pack_id: str) -> None:
+        from pyobs.core.stream_packs import apply_stream_pack
+
+        self._push_undo_state()
+        name = apply_stream_pack(self.project, pack_id)
+        self._apply_theme(self.project.theme)
+        self.compositor.prune_unused_sources()
+        self._refresh_all_ui()
+        save_project(self.project)
+        self._set_status(f"✨ Installed '{name}' 4-Scene Animated Stream Pack!")
+        self._switch_page(0)
+
+    def _run_macro_by_id(self, macro_id: str) -> None:
+        macro = next((m for m in self.project.macros if m.id == macro_id), None)
+        if macro is not None:
+            self.macro_engine.run_macro(macro)
+            self._set_status(f"{macro.emoji} Running macro: {macro.name}")
+
+    def _dispatch_macro_action(self, action: str, param: str) -> None:
+        if action == "play_sound":
+            self._play_sound_by_key(param)
+        elif action == "switch_scene":
+            self._switch_scene_by_name(param)
+        elif action == "toggle_voice":
+            self.toggle_voice_changer()
+        elif action == "set_voice_preset":
+            self.project.voice_changer.preset = param or "normal"
+            self.project.voice_changer.enabled = (param or "normal") != "normal"
+            self.voice_panel.sync_from_config(self.project.voice_changer)
+            self._on_voice_changed()
+        elif action == "toggle_mute":
+            self.audio_mixer_widget.toggle_mute_all()
+        elif action == "save_replay":
+            self.handle_replay_button()
+        elif action == "take_snapshot":
+            self.take_snapshot()
+
+    def _toggle_game_hud(self, visible: bool) -> None:
+        self.project.chat.show_game_hud = bool(visible)
+        if visible:
+            self.game_hud.position_corner()
+            self.game_hud.show()
+            self._set_status("🎮 Single-Monitor Game HUD ON (click-through, always on top)")
+        else:
+            self.game_hud.hide()
+            self._set_status("🎮 Single-Monitor Game HUD OFF")
+
+    def _add_quick_overlay(self, source_type: SourceType) -> None:
+        sc = self._editable_scene()
+        if sc is None:
+            return
+        self._push_undo_state()
+        if source_type == SourceType.CHAT:
+            src = SourceConfig(
+                name="On-Screen Live Chat",
+                source_type=SourceType.CHAT.value,
+                x=1480, y=320, width=400, height=400,
+                settings=SourceConfig.default_settings(SourceType.CHAT),
+            )
+        else:
+            src = SourceConfig(
+                name="Keyboard & Mouse HUD",
+                source_type=SourceType.INPUT_OVERLAY.value,
+                x=40, y=870, width=360, height=170,
+                settings=SourceConfig.default_settings(SourceType.INPUT_OVERLAY),
+            )
+        sc.sources.append(src)
+        self._refresh_all_ui()
+        save_project(self.project)
+        self._set_status(f"Added '{src.name}' to scene '{sc.name}'")
+        self._switch_page(0)
+
+    def _toggle_vertical_record(self) -> None:
+        if self.vertical_output.is_recording:
+            p = self.vertical_output.stop_vertical_recording()
+            self.plugins_page.btn_vert_rec.setText("⏺ Start 9:16 Dual Recording")
+            self._set_status(f"📱 Vertical 9:16 saved → {os.path.basename(p)}")
+            return
+        try:
+            p = self.vertical_output.start_vertical_recording(
+                self.project.video, self.project.recording, self.project.audio, self.project.vertical_dual
+            )
+            self.plugins_page.btn_vert_rec.setText("⏹ Stop 9:16 Dual Recording")
+            self._set_status(f"📱 Recording 9:16 Vertical → {os.path.basename(p)}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Dual 9:16 Error", str(exc))
+
+    def _toggle_vertical_stream(self) -> None:
+        if self.vertical_output.is_streaming:
+            self.vertical_output.stop_vertical_stream()
+            self.plugins_page.btn_vert_stream.setText("📡 Start 9:16 Dual Live Stream")
+            self._set_status("📱 Vertical 9:16 Live Stream stopped")
+            return
+        try:
+            self.vertical_output.start_vertical_stream(
+                self.project.video, self.project.audio, self.project.vertical_dual
+            )
+            self.plugins_page.btn_vert_stream.setText("⏹ Stop 9:16 Dual Live Stream")
+            self._set_status("📱 LIVE on Vertical 9:16 Dual Stream (1080×1920 CBR)!")
+        except Exception as exc:
+            QMessageBox.critical(self, "Dual 9:16 Stream Error", str(exc))
+
+    def _import_studio_pack(self, new_proj: StudioProject) -> None:
+        self._push_undo_state()
+        self.project.scenes = new_proj.scenes
+        self.project.active_program_scene_id = new_proj.active_program_scene_id
+        self.project.active_preview_scene_id = new_proj.active_preview_scene_id
+        self.project.macros = new_proj.macros
+        self.project.theme = new_proj.theme
+        self.plugin_manager.discover_and_load()
+        self.plugins_page.refresh_plugins_list()
+        self.plugins_page.refresh_macros()
+        self._apply_theme(self.project.theme)
+        self.compositor.prune_unused_sources()
+        self._refresh_all_ui()
+        save_project(self.project)
+
+    def _apply_language(self, lang: str) -> None:
+        from pyobs.core.i18n import is_rtl, tr
+
+        code = "ar" if (lang or "en").lower().startswith("ar") else "en"
+        self.project.language = code
+        direction = Qt.LayoutDirection.RightToLeft if is_rtl(code) else Qt.LayoutDirection.LeftToRight
+        self.setLayoutDirection(direction)
+        nav_keys = [
+            ("●   ", "nav_studio"), ("▶   ", "nav_clips"), ("🖼   ", "nav_screenshots"),
+            ("🎙   ", "nav_audio"), ("🎚   ", "nav_recording"), ("⌨   ", "nav_hotkeys"),
+            ("⚙   ", "nav_settings"), ("🧩   ", "nav_plugins"),
+        ]
+        for idx, (ico, key) in enumerate(nav_keys):
+            if idx < len(self._nav_buttons):
+                self._nav_buttons[idx].setText(f"{ico}{tr(key, code).replace('&', '&&')}")
+        self.btn_copy_discord.setText(tr("btn_copy_discord", code))
+        self.btn_snapshot.setText(tr("btn_snap", code))
+        self.btn_compress.setText(tr("btn_compress", code))
+        self._set_status("تم التبديل إلى اللغة العربية (RTL)" if code == "ar" else "Switched to English (LTR)")
+        save_project(self.project)
 
     def keyPressEvent(self, event) -> None:
         fw = QApplication.focusWidget()
@@ -2083,6 +2371,24 @@ class MainWindow(QMainWindow):
                 pass
             self.lbl_cpu.setText(f"CPU {self._last_cpu_pct:.1f}%")
             self.lbl_fps.setText(f"{self.compositor.actual_fps:.0f} FPS")
+            if visible and page_idx == 7:
+                self.plugins_page.refresh_chat_feed()
+            if self.game_hud.isVisible():
+                mic_ch = next((c for c in self.project.audio_channels if c.channel_type == "microphone"), None)
+                mic_muted = bool(mic_ch.muted) if mic_ch is not None else False
+                hud_color = {
+                    "excellent": "#4ade80",
+                    "good": "#a3e635",
+                    "connecting": "#60a5fa",
+                    "reconnecting": "#fbbf24",
+                    "unstable": "#f97316",
+                }.get(live_mode, "#94a3b8")
+                self.game_hud.update_hud(
+                    live_txt,
+                    hud_color,
+                    mic_muted,
+                    self.chat_manager.get_recent_messages(6),
+                )
             if visible and page_idx == 6:
                 v = self.project.video
                 urls = self.project.stream.active_urls()
@@ -2107,6 +2413,19 @@ class MainWindow(QMainWindow):
         self._global_hotkeys.stop()
         try:
             self._toast.close()
+        except Exception:
+            pass
+        try:
+            self.game_hud.close()
+        except Exception:
+            pass
+        try:
+            self.chat_manager.remove_listener(self._on_chat_message_received)
+            self.chat_manager.disconnect()
+        except Exception:
+            pass
+        try:
+            self.vertical_output.shutdown()
         except Exception:
             pass
         try:

@@ -37,6 +37,16 @@ def _sharp_resize(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray
     return cv2.resize(frame, (target_w, target_h), interpolation=interp)
 
 
+def _hex_to_bgr(hex_color: str, fallback: tuple[int, int, int] = (24, 252, 83)) -> tuple[int, int, int]:
+    hx = (hex_color or "").strip().lstrip("#")
+    if len(hx) == 6:
+        try:
+            return (int(hx[4:6], 16), int(hx[2:4], 16), int(hx[0:2], 16))
+        except ValueError:
+            pass
+    return fallback
+
+
 @functools.lru_cache(maxsize=64)
 def _find_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
@@ -1157,6 +1167,158 @@ class TestPatternSource(BaseSource):
         return frame
 
 
+class ChatOverlaySource(BaseSource):
+    """On-screen live Kick / Twitch Chat layer rendered with alpha transparency & sequence caching."""
+
+    def __init__(self, config: SourceConfig):
+        super().__init__(config)
+        self._cache_key: Optional[tuple] = None
+        self._cached_bgra: Optional[np.ndarray] = None
+        self._frame_seq: int = 0
+
+    def get_frame(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
+        from pyobs.core.live_chat import get_live_chat_bus
+
+        w, h = max(120, int(target_w)), max(120, int(target_h))
+        bus = get_live_chat_bus()
+        s = self.config.settings
+        max_msgs = max(2, min(14, int(s.get("max_messages", 7))))
+        bg_hex = str(s.get("bg_color", "#0b0f1a"))
+        bg_op = max(0.0, min(1.0, float(s.get("bg_opacity", 0.72))))
+        acc_hex = str(s.get("accent_color", "#53fc18"))
+        title = str(s.get("title", "LIVE CHAT"))
+        key = (w, h, bus.sequence, max_msgs, bg_hex, round(bg_op, 2), acc_hex, title)
+        if key == self._cache_key and self._cached_bgra is not None:
+            return self._cached_bgra
+
+        bg_bgr = _hex_to_bgr(bg_hex)
+        acc_bgr = _hex_to_bgr(acc_hex)
+        canvas = np.zeros((h, w, 4), dtype=np.uint8)
+        canvas[:, :, :3] = bg_bgr
+        canvas[:, :, 3] = int(round(bg_op * 255))
+
+        # Top accent header bar
+        hdr_h = max(30, min(42, h // 8))
+        canvas[:hdr_h, :, :3] = (min(255, bg_bgr[0] + 14), min(255, bg_bgr[1] + 14), min(255, bg_bgr[2] + 14))
+        canvas[:hdr_h, :, 3] = min(255, int(round(max(bg_op, 0.85) * 255)))
+        cv2.rectangle(canvas, (0, 0), (w - 1, h - 1), (*acc_bgr, 220), 2)
+        cv2.circle(canvas, (18, hdr_h // 2), 6, (*acc_bgr, 255), -1, cv2.LINE_AA)
+        cv2.putText(
+            canvas, title[:22], (32, hdr_h - 11),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.56, (245, 248, 255, 255), 2, cv2.LINE_AA,
+        )
+
+        msgs = bus.get_recent_messages(max_msgs)
+        y = hdr_h + 28
+        row_h = max(24, (h - hdr_h - 16) // max(1, max_msgs))
+        if not msgs:
+            cv2.putText(
+                canvas, "Connect Kick / Twitch chat...", (14, y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (160, 175, 200, 220), 1, cv2.LINE_AA,
+            )
+        else:
+            max_chars = max(14, (w - 28) // 9)
+            for m in msgs[-max_msgs:]:
+                if y > h - 8:
+                    break
+                u_bgr = _hex_to_bgr(m.color)
+                prefix = f"[{m.badge}] " if (m.badge and s.get("show_badges", True)) else ""
+                u_txt = f"{prefix}{m.user}: "
+                cv2.putText(
+                    canvas, u_txt[:22], (14, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (*u_bgr, 255), 2, cv2.LINE_AA,
+                )
+                u_px = min(w - 60, 14 + len(u_txt[:22]) * 9 + 4)
+                body = m.text[: max(8, max_chars - len(u_txt[:22]))]
+                cv2.putText(
+                    canvas, body, (u_px, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.52, (242, 246, 255, 255), 1, cv2.LINE_AA,
+                )
+                y += row_h
+
+        self._cache_key = key
+        self._cached_bgra = canvas
+        self._frame_seq += 1
+        return canvas
+
+
+class InputOverlaySource(BaseSource):
+    """Live Keyboard (WASD + Space + Shift + Ctrl) & Mouse (LMB/RMB) input overlay for gamers."""
+
+    _VK_MAP = {
+        "W": 0x57, "A": 0x41, "S": 0x53, "D": 0x44,
+        "SHIFT": 0x10, "CTRL": 0x11, "SPACE": 0x20,
+        "LMB": 0x01, "RMB": 0x02,
+    }
+
+    def __init__(self, config: SourceConfig):
+        super().__init__(config)
+        self._cache_key: Optional[tuple] = None
+        self._cached_bgra: Optional[np.ndarray] = None
+        self._forced_keys: set[str] = set()
+        self._frame_seq: int = 0
+
+    def _poll_pressed(self) -> tuple[str, ...]:
+        pressed = set(self._forced_keys)
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                get_key = ctypes.windll.user32.GetAsyncKeyState
+                for label, vk in self._VK_MAP.items():
+                    if get_key(vk) & 0x8000:
+                        pressed.add(label)
+            except Exception:
+                pass
+        return tuple(sorted(pressed))
+
+    def get_frame(self, target_w: int, target_h: int) -> Optional[np.ndarray]:
+        w, h = max(180, int(target_w)), max(100, int(target_h))
+        s = self.config.settings
+        acc_hex = str(s.get("accent_color", "#53fc18"))
+        bg_op = max(0.0, min(1.0, float(s.get("bg_opacity", 0.76))))
+        pressed = self._poll_pressed()
+        key = (w, h, acc_hex, round(bg_op, 2), pressed)
+        if key == self._cache_key and self._cached_bgra is not None:
+            return self._cached_bgra
+
+        acc_bgr = _hex_to_bgr(acc_hex)
+        canvas = np.zeros((h, w, 4), dtype=np.uint8)
+        bg_a = int(round(bg_op * 255))
+
+        def _draw_key(rx: float, ry: float, rw: float, rh: float, label: str) -> None:
+            x1, y1 = int(rx * w), int(ry * h)
+            x2, y2 = int((rx + rw) * w), int((ry + rh) * h)
+            active = label in pressed
+            fill = (*acc_bgr, 240) if active else (22, 27, 40, bg_a)
+            fg = (12, 16, 22, 255) if active else (238, 242, 255, 255)
+            border = (*acc_bgr, 255) if active else (75, 88, 118, 220)
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), fill, -1)
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), border, 2)
+            font_sc = max(0.38, min(0.75, (y2 - y1) / 56.0))
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_sc, 2)
+            tx = x1 + max(4, (x2 - x1 - tw) // 2)
+            ty = y1 + (y2 - y1 + th) // 2
+            cv2.putText(canvas, label, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, font_sc, fg, 2, cv2.LINE_AA)
+
+        # Left side: WASD + Shift/Ctrl + Space
+        _draw_key(0.24, 0.06, 0.16, 0.27, "W")
+        _draw_key(0.06, 0.37, 0.16, 0.27, "A")
+        _draw_key(0.24, 0.37, 0.16, 0.27, "S")
+        _draw_key(0.42, 0.37, 0.16, 0.27, "D")
+        _draw_key(0.06, 0.68, 0.18, 0.25, "SHIFT")
+        _draw_key(0.26, 0.68, 0.32, 0.25, "SPACE")
+        # Right side: Mouse LMB / RMB
+        _draw_key(0.65, 0.10, 0.14, 0.42, "LMB")
+        _draw_key(0.81, 0.10, 0.14, 0.42, "RMB")
+        _draw_key(0.65, 0.56, 0.30, 0.36, "CTRL")
+
+        self._cache_key = key
+        self._cached_bgra = canvas
+        self._frame_seq += 1
+        return canvas
+
+
 def create_source_backend(config: SourceConfig) -> BaseSource:
     st = config.source_type
     if st == SourceType.SCREEN.value:
@@ -1183,4 +1345,8 @@ def create_source_backend(config: SourceConfig) -> BaseSource:
         from pyobs.core.browser_source import BrowserSource
 
         return BrowserSource(config)
+    if st == SourceType.CHAT.value:
+        return ChatOverlaySource(config)
+    if st == SourceType.INPUT_OVERLAY.value:
+        return InputOverlaySource(config)
     return ColorSource(config)

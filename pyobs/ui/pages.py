@@ -414,10 +414,28 @@ class AudioVoicePage(QWidget):
 
         title = QLabel("Audio & Voice")
         title.setObjectName("pageTitle")
-        sub = QLabel("Live audio mixer, 12 built-in voice changer presets, per-channel DSP, and soundboard pads.")
+        sub = QLabel("Live audio mixer, 27-voice STFT changer, AI spectral noise removal, Smart Auto-Ducking & 30 real sounds.")
         sub.setStyleSheet("color: #8e99b3; font-size: 13px;")
         root.addWidget(title)
         root.addWidget(sub)
+
+        # Broadcast Auto-Ducking quick strip
+        duck_card = QFrame()
+        duck_card.setObjectName("settingsCardBox")
+        d_lay = QHBoxLayout(duck_card)
+        d_lay.setContentsMargins(14, 8, 14, 8)
+        d_lbl = QLabel("🎙 <b>Smart Auto-Ducking</b> — Automatically lowers game/music volume while you speak")
+        self.duck_toggle = ToggleSwitch(project.audio.auto_ducking_enabled)
+        self.duck_toggle.toggled.connect(self._on_ducking_toggled)
+        self.duck_db_spin = QSpinBox()
+        self.duck_db_spin.setRange(-20, -3)
+        self.duck_db_spin.setSuffix(" dB")
+        self.duck_db_spin.setValue(int(round(project.audio.auto_ducking_db)))
+        self.duck_db_spin.valueChanged.connect(self._on_duck_db_changed)
+        d_lay.addWidget(d_lbl, 1)
+        d_lay.addWidget(self.duck_db_spin)
+        d_lay.addWidget(self.duck_toggle)
+        root.addWidget(duck_card)
 
         self.tabs = QTabWidget()
 
@@ -452,6 +470,15 @@ class AudioVoicePage(QWidget):
         self.tabs.addTab(self.soundboard_panel, "🎛  Soundboard")
 
         root.addWidget(self.tabs, 1)
+
+    def _on_ducking_toggled(self, enabled: bool) -> None:
+        self.project.audio.auto_ducking_enabled = enabled
+        self.mixer.auto_ducking_enabled = enabled
+        self.status_message.emit(f"Smart Auto-Ducking {'ON' if enabled else 'OFF'} ({self.project.audio.auto_ducking_db:.0f} dB)")
+
+    def _on_duck_db_changed(self, val: int) -> None:
+        self.project.audio.auto_ducking_db = float(val)
+        self.mixer.auto_ducking_db = float(val)
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +550,7 @@ class HotkeysPage(QWidget):
 # ---------------------------------------------------------------------------
 class AppSettingsPage(QWidget):
     theme_changed = pyqtSignal(str)
+    language_changed = pyqtSignal(str)
     settings_changed = pyqtSignal()
     status_message = pyqtSignal(str)
     open_advanced_stream_requested = pyqtSignal()
@@ -683,6 +711,19 @@ class AppSettingsPage(QWidget):
             self.theme_combo.setCurrentIndex(ti)
         self.theme_combo.currentIndexChanged.connect(lambda _: self.theme_changed.emit(str(self.theme_combo.currentData())))
         app_card.add_row("App theme", self.theme_combo)
+
+        from pyobs.core.i18n import SUPPORTED_LANGUAGES
+
+        self.lang_combo = QComboBox()
+        for code, lbl in SUPPORTED_LANGUAGES:
+            self.lang_combo.addItem(lbl, code)
+        li = self.lang_combo.findData(getattr(project, "language", "en"))
+        if li >= 0:
+            self.lang_combo.setCurrentIndex(li)
+        self.lang_combo.currentIndexChanged.connect(
+            lambda _: self.language_changed.emit(str(self.lang_combo.currentData()))
+        )
+        app_card.add_row("Language / اللغة", self.lang_combo, "Switch instantly between English and Arabic (RTL)")
 
         self.remote_toggle = ToggleSwitch(False)
         self.remote_toggle.toggled.connect(self.toggle_remote_requested.emit)

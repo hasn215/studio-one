@@ -631,9 +631,17 @@ class AudioDSPDialog(QDialog):
         self.vfx_cb.toggled.connect(lambda v: setattr(self.channel, "voice_fx_enabled", v))
         root.addWidget(self.vfx_cb)
 
-        # Noise Gate
-        gate_box = QGroupBox("Noise Gate (Cut background hum / keyboard)")
+        # AI Noise Suppression + Noise Gate
+        gate_box = QGroupBox("AI Noise Suppression & Noise Gate (Cut PC fans, AC hum & keyboard)")
         g_form = QFormLayout(gate_box)
+        ai_cb = QCheckBox("Enable Real-Time Spectral AI Noise Suppression (Recommended for Mic)")
+        ai_cb.setChecked(bool(getattr(self.dsp, "ai_noise_suppression", False)))
+        ai_cb.toggled.connect(lambda v: setattr(self.dsp, "ai_noise_suppression", v))
+        g_form.addRow("", ai_cb)
+        g_form.addRow(
+            "AI Strength:",
+            self._slider(20, 100, int(round(getattr(self.dsp, "ai_noise_strength", 0.78) * 100)), "%", lambda v: setattr(self.dsp, "ai_noise_strength", v / 100.0)),
+        )
         g_cb = QCheckBox("Enable Noise Gate")
         g_cb.setChecked(self.dsp.noise_gate_enabled)
         g_cb.toggled.connect(lambda v: setattr(self.dsp, "noise_gate_enabled", v))

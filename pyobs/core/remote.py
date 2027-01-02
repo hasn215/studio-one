@@ -13,13 +13,14 @@ _REMOTE_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
-<title>Studio Remote Deck</title>
+<title>Studio One v4 — Studio Remote Deck</title>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0c0f17; color: #e8edf8; padding: 14px; }
-  h1 { font-size: 16px; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
+  h1 { font-size: 16px; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .pill { font-size: 11px; padding: 4px 10px; border-radius: 99px; background: #1c2233; color: #8fa3c8; font-weight: 700; }
   .pill.live { background: #16a34a; color: #fff; }
+  .pill.warn { background: #d97706; color: #fff; }
   .pill.rec { background: #dc2626; color: #fff; }
   .sec { margin-bottom: 16px; }
   .sec h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #7f8ea8; margin: 0 0 8px; }
@@ -27,36 +28,48 @@ _REMOTE_HTML = """<!doctype html>
   .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
   button {
     background: #171c2b; color: #eef2ff; border: 1px solid #2b344d; border-radius: 10px;
-    padding: 14px 10px; font-size: 13px; font-weight: 600; cursor: pointer; transition: transform .08s, background .15s;
+    padding: 13px 10px; font-size: 13px; font-weight: 600; cursor: pointer; transition: transform .08s, background .15s;
   }
   button:active { transform: scale(0.96); }
   button.active { background: #2563eb; border-color: #60a5fa; color: #fff; }
   button.danger { background: #b91c1c; border-color: #f87171; color: #fff; }
   button.success { background: #15803d; border-color: #4ade80; color: #fff; }
   button.accent { background: #7c3aed; border-color: #a78bfa; color: #fff; }
+  #chatbox { background: #111625; border: 1px solid #25304a; border-radius: 10px; padding: 10px; max-height: 165px; overflow-y: auto; font-size: 12px; line-height: 1.45; }
+  .cmsg { margin-bottom: 4px; }
 </style>
 </head>
 <body>
   <h1>
-    <span>Studio Remote Deck</span>
+    <span>⚡ Studio One v4 Deck</span>
     <span id="badges"><span class="pill" id="b-live">OFFLINE</span> <span class="pill" id="b-rec">IDLE</span></span>
   </h1>
 
   <div class="sec">
-    <h2>Broadcast Transport</h2>
+    <h2>Broadcast &amp; Dual Output</h2>
     <div class="grid">
       <button id="btn-rec" onclick="act('toggle_recording')">⏺ Record</button>
       <button id="btn-stream" onclick="act('toggle_streaming')">📡 Go Live</button>
       <button class="accent" onclick="act('save_replay')">⏪ Save Replay</button>
-      <button onclick="act('take_snapshot')">📸 Snapshot</button>
-      <button onclick="act('trigger_transition')">✨ Transition</button>
+      <button id="btn-vert" onclick="act('toggle_vertical_dual')">📱 Dual 9:16</button>
+      <button id="btn-hud" onclick="act('toggle_game_hud')">🎮 Game HUD</button>
       <button onclick="act('toggle_mute_all')">🔇 Mute All</button>
     </div>
   </div>
 
   <div class="sec">
+    <h2>Multi-Action Macros</h2>
+    <div class="grid" id="macros"></div>
+  </div>
+
+  <div class="sec">
     <h2>Scenes</h2>
     <div class="grid" id="scenes"></div>
+  </div>
+
+  <div class="sec">
+    <h2>Live Kick / Twitch Chat</h2>
+    <div id="chatbox">Waiting for chat messages...</div>
   </div>
 
   <div class="sec">
@@ -82,13 +95,22 @@ async function refresh() {
     const r = await fetch('/api/state');
     const s = await r.json();
     const bl = document.getElementById('b-live');
-    bl.textContent = s.is_streaming ? 'LIVE' : 'OFFLINE';
-    bl.className = 'pill' + (s.is_streaming ? ' live' : '');
+    if (s.is_streaming) {
+      const br = s.stream_bitrate_kbps ? ` ${Math.round(s.stream_bitrate_kbps)}k` : '';
+      const hl = s.stream_health || 'LIVE';
+      bl.textContent = `LIVE${br} • ${hl}`;
+      bl.className = 'pill ' + (hl === 'UNSTABLE' || hl === 'RECONNECTING' ? 'warn' : 'live');
+    } else {
+      bl.textContent = 'OFFLINE';
+      bl.className = 'pill';
+    }
     const br = document.getElementById('b-rec');
     br.textContent = s.is_recording ? 'REC' : 'IDLE';
     br.className = 'pill' + (s.is_recording ? ' rec' : '');
     document.getElementById('btn-rec').className = s.is_recording ? 'danger' : '';
     document.getElementById('btn-stream').className = s.is_streaming ? 'success' : '';
+    document.getElementById('btn-vert').className = s.is_vertical_active ? 'accent' : '';
+    document.getElementById('btn-hud').className = s.game_hud_visible ? 'active' : '';
 
     function buildBtns(containerId, items, makeBtn) {
       const el = document.getElementById(containerId);
@@ -97,6 +119,14 @@ async function refresh() {
         el.appendChild(makeBtn(item));
       }
     }
+
+    buildBtns('macros', s.macros || [], m => {
+      const b = document.createElement('button');
+      b.style.borderLeft = `4px solid ${m.color || '#53fc18'}`;
+      b.textContent = `${m.emoji || '⚡'} ${m.name}`;
+      b.addEventListener('click', () => act('run_macro', {id: m.id}));
+      return b;
+    });
 
     buildBtns('scenes', s.scenes || [], sc => {
       const b = document.createElement('button');
@@ -121,6 +151,23 @@ async function refresh() {
       b.addEventListener('click', () => act('trigger_pad', {id: p.id}));
       return b;
     });
+
+    const cb = document.getElementById('chatbox');
+    const msgs = s.chat_messages || [];
+    if (msgs.length) {
+      cb.textContent = '';
+      for (const m of msgs.slice(-12)) {
+        const div = document.createElement('div');
+        div.className = 'cmsg';
+        const u = document.createElement('b');
+        u.style.color = m.color || '#53fc18';
+        u.textContent = `${m.user}: `;
+        div.appendChild(u);
+        div.appendChild(document.createTextNode(m.text));
+        cb.appendChild(div);
+      }
+      cb.scrollTop = cb.scrollHeight;
+    }
   } catch (e) {}
 }
 refresh();

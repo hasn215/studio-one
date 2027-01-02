@@ -312,6 +312,10 @@ class AudioMixer:
         self._pcm_callbacks: List[Callable[[bytes], None]] = []
         self._multitrack_callbacks: List[Callable[[bytes, bytes, bytes], None]] = []
         self.ptt_pressed: bool = False
+        self.auto_ducking_enabled: bool = False
+        self.auto_ducking_db: float = -9.0
+        self._duck_gain: float = 1.0
+        self.plugin_manager = None
         self._master_meter = MeterReading()
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -475,7 +479,7 @@ class AudioMixer:
             callbacks = list(self._pcm_callbacks)
             mt_callbacks = list(self._multitrack_callbacks)
 
-        need_stems = bool(mt_callbacks)
+        need_stems = bool(mt_callbacks) or self.auto_ducking_enabled
         mic_mix = np.zeros((n, self.num_channels), dtype=np.float32) if need_stems else None
         game_mix = np.zeros((n, self.num_channels), dtype=np.float32) if need_stems else None
 
@@ -497,12 +501,16 @@ class AudioMixer:
             if st is None:
                 continue
             blk = st.read_block(n, eff_vc)
-            mix += blk
-            if need_stems:
-                if cfg.channel_type == "microphone" or cfg.voice_fx_enabled:
+            is_mic = cfg.channel_type == "microphone" or (
+                cfg.voice_fx_enabled and cfg.channel_type not in ("desktop", "app_audio")
+            )
+            if need_stems and mic_mix is not None and game_mix is not None:
+                if is_mic:
                     mic_mix += blk
                 else:
                     game_mix += blk
+            else:
+                mix += blk
             if cfg.monitoring or (eff_vc.hear_myself and cfg.voice_fx_enabled):
                 if monitor_buf is None:
                     monitor_buf = blk.copy()
@@ -512,13 +520,35 @@ class AudioMixer:
         # Fast-skip soundboard allocation when no SFX pads are playing
         if self.soundboard.has_active():
             sfx = self.soundboard.read_mix(n)
-            mix += sfx
             if need_stems and game_mix is not None:
                 game_mix += sfx
+            else:
+                mix += sfx
             if monitor_buf is None:
                 monitor_buf = sfx.copy()
             else:
                 monitor_buf += sfx
+
+        # Smart Auto-Ducking: smoothly lower game/desktop audio whenever the streamer talks
+        if need_stems and mic_mix is not None and game_mix is not None:
+            if self.auto_ducking_enabled:
+                mic_rms = float(np.sqrt(np.mean(mic_mix * mic_mix)))
+                mic_db = linear_to_db(mic_rms)
+                duck_target = (10.0 ** (max(-24.0, min(-1.0, float(self.auto_ducking_db))) / 20.0)) if mic_db > -34.0 else 1.0
+                alpha = 0.35 if duck_target < self._duck_gain else 0.08
+                prev_d = self._duck_gain
+                self._duck_gain += (duck_target - self._duck_gain) * alpha
+                if abs(self._duck_gain - prev_d) > 1e-4:
+                    ramp = np.linspace(prev_d, self._duck_gain, n, dtype=np.float32)[:, None]
+                    game_mix = game_mix * ramp
+                else:
+                    game_mix = game_mix * self._duck_gain
+            else:
+                self._duck_gain = 1.0
+            mix = mic_mix + game_mix
+
+        if self.plugin_manager is not None:
+            mix = self.plugin_manager.apply_audio_hooks(mix, self.sample_rate)
 
         mix = _soft_limit(mix)
         rms_l = float(np.sqrt(np.mean(mix[:, 0] ** 2)))

@@ -332,6 +332,10 @@ class SceneCompositor:
                 prog_scene = self.project.get_scene(self.project.active_program_scene_id)
                 program_frame = self.render_scene(prog_scene)
 
+            pm = getattr(self, "plugin_manager", None)
+            if pm is not None:
+                program_frame = pm.apply_video_hooks(program_frame)
+
             # Render Preview (in Studio Mode may differ from Program)
             if self.project.studio_mode:
                 prev_scene = self.project.get_scene(self.project.active_preview_scene_id)

@@ -20,6 +20,8 @@ class SourceType(str, Enum):
     TICKER = "ticker"
     SLIDESHOW = "slideshow"
     BROWSER = "browser"
+    CHAT = "chat"
+    INPUT_OVERLAY = "input_overlay"
 
 
 class FilterType(str, Enum):
@@ -46,6 +48,9 @@ class TransitionType(str, Enum):
     WIPE_RIGHT = "wipe_right"
     DIP_TO_BLACK = "dip_to_black"
     ZOOM = "zoom"
+    STINGER_KICK = "stinger_kick"
+    STINGER_CYBER = "stinger_cyber"
+    STINGER_GOLD = "stinger_gold"
 
 
 class QualityMode(str, Enum):
@@ -299,6 +304,22 @@ class SourceConfig:
                 "mute_audio": False,
                 "reload_nonce": 0,
             }
+        if source_type == SourceType.CHAT:
+            return {
+                "max_messages": 7,
+                "font_size": 22,
+                "bg_color": "#0b0f1a",
+                "bg_opacity": 0.72,
+                "accent_color": "#53fc18",  # Kick Acid Green
+                "show_badges": True,
+                "title": "LIVE CHAT",
+            }
+        if source_type == SourceType.INPUT_OVERLAY:
+            return {
+                "style": "wasd_mouse",  # wasd_mouse | compact
+                "accent_color": "#53fc18",
+                "bg_opacity": 0.76,
+            }
         return {}
 
     def to_dict(self) -> Dict[str, Any]:
@@ -361,10 +382,12 @@ class SceneConfig:
 
 @dataclass
 class AudioDSPConfig:
-    """Per-channel pro audio DSP settings."""
+    """Per-channel pro audio DSP settings (including real-time spectral AI noise removal)."""
 
     noise_gate_enabled: bool = False
     noise_gate_db: float = -42.0        # -60..-10 dB
+    ai_noise_suppression: bool = False  # real-time spectral Wiener noise removal
+    ai_noise_strength: float = 0.78     # 0.2..1.0
     compressor_enabled: bool = False
     compressor_threshold_db: float = -18.0
     compressor_ratio: float = 4.0       # 1.5..12.0
@@ -383,6 +406,8 @@ class AudioDSPConfig:
         return cls(
             noise_gate_enabled=bool(data.get("noise_gate_enabled", False)),
             noise_gate_db=float(data.get("noise_gate_db", -42.0)),
+            ai_noise_suppression=bool(data.get("ai_noise_suppression", False)),
+            ai_noise_strength=float(data.get("ai_noise_strength", 0.78)),
             compressor_enabled=bool(data.get("compressor_enabled", False)),
             compressor_threshold_db=float(data.get("compressor_threshold_db", -18.0)),
             compressor_ratio=float(data.get("compressor_ratio", 4.0)),
@@ -766,6 +791,8 @@ class StreamSettings:
 class AudioSettings:
     sample_rate: int = 48000
     channels: int = 2
+    auto_ducking_enabled: bool = False
+    auto_ducking_db: float = -9.0       # -18..-3 dB ducking on game/desktop when talking
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -775,6 +802,161 @@ class AudioSettings:
         return cls(
             sample_rate=int(data.get("sample_rate", 48000)),
             channels=int(data.get("channels", 2)),
+            auto_ducking_enabled=bool(data.get("auto_ducking_enabled", False)),
+            auto_ducking_db=float(data.get("auto_ducking_db", -9.0)),
+        )
+
+
+@dataclass
+class ChatSettings:
+    platform: str = "kick"              # kick | twitch
+    channel: str = ""
+    show_game_hud: bool = False
+    chat_sound_triggers: bool = True
+    trigger_cooldown_sec: int = 12
+    hud_opacity: float = 0.82
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ChatSettings":
+        return cls(
+            platform=str(data.get("platform", "kick")),
+            channel=str(data.get("channel", "")),
+            show_game_hud=bool(data.get("show_game_hud", False)),
+            chat_sound_triggers=bool(data.get("chat_sound_triggers", True)),
+            trigger_cooldown_sec=max(1, int(data.get("trigger_cooldown_sec", 12))),
+            hud_opacity=float(data.get("hud_opacity", 0.82)),
+        )
+
+
+@dataclass
+class VerticalDualSettings:
+    enabled: bool = False
+    layout: str = "split_cam"           # split_cam | blur_fill
+    dual_record: bool = True
+    dual_stream_url: str = ""
+    dual_stream_key: str = ""
+    auto_vertical_replay: bool = False
+    bitrate_kbps: int = 4500
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "VerticalDualSettings":
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            layout=str(data.get("layout", "split_cam")),
+            dual_record=bool(data.get("dual_record", True)),
+            dual_stream_url=str(data.get("dual_stream_url", "")),
+            dual_stream_key=str(data.get("dual_stream_key", "")),
+            auto_vertical_replay=bool(data.get("auto_vertical_replay", False)),
+            bitrate_kbps=int(data.get("bitrate_kbps", 4500)),
+        )
+
+
+@dataclass
+class MacroStep:
+    action: str = "play_sound"  # switch_scene | play_sound | toggle_voice | set_voice_preset | toggle_mute | save_replay | take_snapshot | wait_ms
+    param: str = ""
+    delay_ms: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MacroStep":
+        return cls(
+            action=str(data.get("action", "play_sound")),
+            param=str(data.get("param", "")),
+            delay_ms=max(0, int(data.get("delay_ms", 0))),
+        )
+
+
+@dataclass
+class MacroConfig:
+    id: str = field(default_factory=_new_id)
+    name: str = "Macro"
+    emoji: str = "⚡"
+    color: str = "#53fc18"
+    hotkey: str = ""
+    steps: List[MacroStep] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "emoji": self.emoji,
+            "color": self.color,
+            "hotkey": self.hotkey,
+            "steps": [s.to_dict() for s in self.steps],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MacroConfig":
+        return cls(
+            id=data.get("id", _new_id()),
+            name=str(data.get("name", "Macro")),
+            emoji=str(data.get("emoji", "⚡")),
+            color=str(data.get("color", "#53fc18")),
+            hotkey=str(data.get("hotkey", "")),
+            steps=[MacroStep.from_dict(s) for s in data.get("steps", [])],
+        )
+
+
+def default_macros() -> List[MacroConfig]:
+    return [
+        MacroConfig(
+            id="macro_hype",
+            name="Hype Clutch",
+            emoji="🔥",
+            color="#f97316",
+            steps=[
+                MacroStep(action="play_sound", param="airhorn"),
+                MacroStep(action="save_replay", param="", delay_ms=250),
+                MacroStep(action="take_snapshot", param="", delay_ms=250),
+            ],
+        ),
+        MacroConfig(
+            id="macro_brb",
+            name="Quick BRB",
+            emoji="☕",
+            color="#38bdf8",
+            steps=[
+                MacroStep(action="switch_scene", param="BRB / Ending"),
+                MacroStep(action="toggle_mute", param="on", delay_ms=150),
+            ],
+        ),
+        MacroConfig(
+            id="macro_gg",
+            name="Victory GG",
+            emoji="🏆",
+            color="#53fc18",
+            steps=[
+                MacroStep(action="play_sound", param="victory"),
+                MacroStep(action="play_sound", param="applause", delay_ms=600),
+            ],
+        ),
+    ]
+
+
+@dataclass
+class AutoSceneSwitcherConfig:
+    enabled: bool = False
+    game_scene_name: str = "In-Game"
+    idle_scene_name: str = "Just Chatting"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AutoSceneSwitcherConfig":
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            game_scene_name=str(data.get("game_scene_name", "In-Game")),
+            idle_scene_name=str(data.get("idle_scene_name", "Just Chatting")),
         )
 
 
@@ -830,6 +1012,7 @@ def default_soundboard_pads() -> List[SoundPadConfig]:
 class StudioProject:
     collection_name: str = "Studio One"
     theme: str = "ember"                # ember | midnight | neon | slate
+    language: str = "en"                # en | ar
     scenes: List[SceneConfig] = field(default_factory=list)
     active_program_scene_id: str = ""
     active_preview_scene_id: str = ""
@@ -843,6 +1026,11 @@ class StudioProject:
     stream: StreamSettings = field(default_factory=StreamSettings)
     audio: AudioSettings = field(default_factory=AudioSettings)
     hotkeys: HotkeySettings = field(default_factory=HotkeySettings)
+    chat: ChatSettings = field(default_factory=ChatSettings)
+    vertical_dual: VerticalDualSettings = field(default_factory=VerticalDualSettings)
+    macros: List[MacroConfig] = field(default_factory=default_macros)
+    auto_switcher: AutoSceneSwitcherConfig = field(default_factory=AutoSceneSwitcherConfig)
+    enabled_plugins: Dict[str, bool] = field(default_factory=dict)
     remote_port: int = 8765
 
     def get_scene(self, scene_id: str) -> Optional[SceneConfig]:
@@ -888,6 +1076,7 @@ class StudioProject:
         return {
             "collection_name": self.collection_name,
             "theme": self.theme,
+            "language": self.language,
             "scenes": [s.to_dict() for s in self.scenes],
             "active_program_scene_id": self.active_program_scene_id,
             "active_preview_scene_id": self.active_preview_scene_id,
@@ -901,6 +1090,11 @@ class StudioProject:
             "stream": self.stream.to_dict(),
             "audio": self.audio.to_dict(),
             "hotkeys": self.hotkeys.to_dict(),
+            "chat": self.chat.to_dict(),
+            "vertical_dual": self.vertical_dual.to_dict(),
+            "macros": [m.to_dict() for m in self.macros],
+            "auto_switcher": self.auto_switcher.to_dict(),
+            "enabled_plugins": dict(self.enabled_plugins),
             "remote_port": self.remote_port,
         }
 
@@ -924,9 +1118,12 @@ class StudioProject:
             and all((not p.file_path) and (p.builtin_sfx in _LEGACY_DEFAULT_SFX) for p in pads)
         ):
             pads = default_soundboard_pads()
+        macros_raw = data.get("macros")
+        macros = [MacroConfig.from_dict(m) for m in macros_raw] if macros_raw else default_macros()
         return cls(
             collection_name=data.get("collection_name", "Studio One"),
             theme=str(data.get("theme", "ember")),
+            language=str(data.get("language", "en")),
             scenes=scenes,
             active_program_scene_id=prog_id,
             active_preview_scene_id=prev_id,
@@ -940,6 +1137,11 @@ class StudioProject:
             stream=StreamSettings.from_dict(data.get("stream", {})),
             audio=AudioSettings.from_dict(data.get("audio", {})),
             hotkeys=HotkeySettings.from_dict(data.get("hotkeys", {})),
+            chat=ChatSettings.from_dict(data.get("chat", {})),
+            vertical_dual=VerticalDualSettings.from_dict(data.get("vertical_dual", {})),
+            macros=macros,
+            auto_switcher=AutoSceneSwitcherConfig.from_dict(data.get("auto_switcher", {})),
+            enabled_plugins=dict(data.get("enabled_plugins", {})),
             remote_port=int(data.get("remote_port", 8765)),
         )
 
