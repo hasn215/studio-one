@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Hasn215.StudioOne
+PackageVersion: 3.7.0
+PackageLocale: en-US
+Publisher: hasn215
+PublisherUrl: https://github.com/hasn215
+PublisherSupportUrl: https://github.com/hasn215/studio-one/issues
+PackageName: Studio One
+PackageUrl: https://github.com/hasn215/studio-one
+License: MIT
+LicenseUrl: https://github.com/hasn215/studio-one
+ShortDescription: Calm, user-friendly game recorder, lossless clips trimmer, 12-voice changer, Discord compressor, and live broadcaster.
+Description: |-
+  Studio One is a free, open-source desktop studio designed as an effortless alternative to OBS and Medal.
+  Features sharp 1080p60/4K desktop & game recording, Instant Replay buffer, a visual Clips Gallery with
+  1-second lossless FFmpeg trimming, 1-click Copy for Discord (< 10 MB auto-compress to clipboard),
+  a real-time 12-voice changer & 8-pad soundboard, and Multi-RTMP live streaming.
+Moniker: studio-one
+Tags:
+  - screen-recorder
+  - obs-alternative
+  - clipping
+  - game-recorder
+  - voice-changer
+  - discord
+  - streaming
+  - video-trimmer
+ReleaseNotesUrl: https://github.com/hasn215/studio-one/releases/tag/v3.7.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
