@@ -490,12 +490,26 @@ class SoundPadConfig:
         )
 
 
+def normalize_server_url(url: str, service: str = "") -> str:
+    """Clean server URLs (strip spaces/trailing slash, auto-add rtmps:// for bare Kick IVS hostnames)."""
+    cleaned = "".join((url or "").split()).rstrip("/")
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    if not low.startswith(("rtmp://", "rtmps://", "srt://", "udp://")):
+        if "live-video.net" in low or "kick" in (service or "").lower() or ":443" in low:
+            cleaned = f"rtmps://{cleaned}"
+        elif "." in cleaned:
+            cleaned = f"rtmp://{cleaned}"
+    return cleaned
+
+
 def sanitize_stream_key(key: str, server_url: str = "") -> str:
     """Clean pasted stream keys (strip spaces/newlines/accidental server URL prefix)."""
     cleaned = "".join((key or "").split()).strip("/")
     if not cleaned:
         return ""
-    base = (server_url or "").strip().rstrip("/")
+    base = normalize_server_url(server_url)
     if base and cleaned.lower().startswith(base.lower() + "/"):
         cleaned = cleaned[len(base) + 1 :].lstrip("/")
     elif cleaned.lower().startswith(("rtmp://", "rtmps://")):
@@ -516,7 +530,7 @@ class StreamDestination:
     enabled: bool = True
 
     def full_rtmp_url(self) -> str:
-        base = (self.server_url or "").strip().rstrip("/")
+        base = normalize_server_url(self.server_url, self.service)
         key = sanitize_stream_key(self.stream_key, base)
         if key:
             return f"{base}/{key}"
@@ -683,7 +697,7 @@ class StreamSettings:
         return w, h, fps
 
     def full_rtmp_url(self) -> str:
-        base = (self.server_url or "").strip().rstrip("/")
+        base = normalize_server_url(self.server_url, self.service)
         key = sanitize_stream_key(self.stream_key, base)
         if key:
             url = f"{base}/{key}"

@@ -40,12 +40,13 @@ from pyobs.models import (
 
 
 def test_strict_cbr_encoder_flags_across_all_codecs() -> None:
-    """Verify strict CBR, locked 2s keyframes, and tight VBV buffer for software & GPU encoders."""
-    x264 = _build_video_encoder_args("stream", "libx264", "veryfast", 4500, None, 120, "cbr", True, 2)
-    assert "-profile:v" in x264 and "high" in x264
+    """Verify strict CBR, H.264 Main profile (Kick IVS spec), 0 B-frames, locked 2s keyframes & tight VBV."""
+    x264 = _build_video_encoder_args("stream", "libx264", "veryfast", 6000, None, 120, "cbr", True, 2)
+    assert "-profile:v" in x264 and x264[x264.index("-profile:v") + 1] == "main"
+    assert "-bf" in x264 and x264[x264.index("-bf") + 1] == "0"
     assert "-sc_threshold" in x264 and "0" in x264
     assert "-force_key_frames" in x264 and "expr:gte(t,n_forced*2)" in x264
-    assert "-bufsize" in x264 and x264[x264.index("-bufsize") + 1] == "4500k"
+    assert "-bufsize" in x264 and x264[x264.index("-bufsize") + 1] == "6000k"
     assert "-x264-params" in x264
     x264_p = x264[x264.index("-x264-params") + 1]
     assert "nal-hrd=cbr" in x264_p
@@ -56,40 +57,46 @@ def test_strict_cbr_encoder_flags_across_all_codecs() -> None:
     assert "-tune" in x264 and "zerolatency" in x264
 
     nvenc = _build_video_encoder_args("stream", "h264_nvenc", "veryfast", 6000, None, 120, "cbr", True, 2)
+    assert nvenc[nvenc.index("-profile:v") + 1] == "main"
     assert "-rc" in nvenc and "cbr" in nvenc
     assert "-cbr" in nvenc and "true" in nvenc
     assert "-strict_gop" in nvenc and "-forced-idr" in nvenc and "-no-scenecut" in nvenc
     assert "-zerolatency" in nvenc and nvenc[nvenc.index("-bufsize") + 1] == "6000k"
 
     amf = _build_video_encoder_args("stream", "h264_amf", "veryfast", 6000, None, 120, "cbr", True, 2)
+    assert amf[amf.index("-profile:v") + 1] == "main"
     assert "-rc" in amf and "cbr" in amf
     assert "-filler_data" in amf and "-enforce_hrd" in amf
 
     qsv = _build_video_encoder_args("stream", "h264_qsv", "veryfast", 6000, None, 120, "cbr", True, 2)
+    assert qsv[qsv.index("-profile:v") + 1] == "main"
     assert "-strict_gop" in qsv and "-look_ahead" in qsv
 
     vt = _build_video_encoder_args("stream", "h264_videotoolbox", "veryfast", 6000, None, 120, "cbr", True, 2)
+    assert vt[vt.index("-profile:v") + 1] == "main"
     assert "-realtime" in vt and vt[vt.index("-bufsize") + 1] == "6000k"
 
 
 def test_rtmp_ffmpeg_cmd_uses_yuv420p_tcp_nodelay_and_flvflags() -> None:
     pipe = FFmpegOutputPipeline(
         mode="stream",
-        target="rtmp://fra05.contribute.live-video.net/app/live_test_key",
-        width=1280,
-        height=720,
+        target="rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_kick",
+        width=1920,
+        height=1080,
         fps=60,
         sample_rate=48000,
         audio_channels=2,
         video_codec="libx264",
         preset="veryfast",
-        video_bitrate_kbps=4500,
+        video_bitrate_kbps=6000,
         audio_bitrate_kbps=160,
         keyframe_interval_sec=2,
         rate_control="cbr",
         low_latency=True,
     )
     cmd = pipe._build_ffmpeg_cmd("ffmpeg", ["pipe:5"])
+    assert "-probesize" in cmd and cmd[cmd.index("-probesize") + 1] == "32"
+    assert "-analyzeduration" in cmd and cmd[cmd.index("-analyzeduration") + 1] == "0"
     assert "-pixel_format" in cmd and cmd[cmd.index("-pixel_format") + 1] == "yuv420p"
     assert "-tcp_nodelay" in cmd and cmd[cmd.index("-tcp_nodelay") + 1] == "1"
     assert "-rtmp_buffer" in cmd and cmd[cmd.index("-rtmp_buffer") + 1] == "1000"
@@ -99,9 +106,18 @@ def test_rtmp_ffmpeg_cmd_uses_yuv420p_tcp_nodelay_and_flvflags() -> None:
 
 
 def test_stream_key_sanitization_and_bandwidth_test_url() -> None:
-    assert sanitize_stream_key("  live_12345_secret \r\n ") == "live_12345_secret"
+    assert sanitize_stream_key("  sk_eu-central-1_secret \r\n ") == "sk_eu-central-1_secret"
     assert sanitize_stream_key("rtmp://live.twitch.tv/app/live_999_key", "rtmp://live.twitch.tv/app") == "live_999_key"
     assert sanitize_stream_key("rtmps://a.rtmps.youtube.com/live2/abcd-efgh") == "abcd-efgh"
+
+    # Kick bare URL without rtmps:// auto-normalizes cleanly
+    st_kick = StreamSettings(
+        service="Kick",
+        server_url="fa723fc1b171.global-contribute.live-video.net:443/app/",
+        stream_key=" sk_me-south-1_abc123 \n",
+    )
+    assert st_kick.full_rtmp_url() == "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_me-south-1_abc123"
+    assert st_kick.active_urls() == [st_kick.full_rtmp_url()]
 
     st = StreamSettings(
         service="Twitch",
@@ -124,55 +140,65 @@ def test_stream_key_sanitization_and_bandwidth_test_url() -> None:
 
 
 def test_stream_resolution_and_fps_auto_cap_protects_twitch() -> None:
-    # 4K 144 FPS recording must NOT push 4K 144 FPS straight into Twitch RTMP!
+    # 4K 144 FPS recording must NOT push 4K 144 FPS straight into Kick/Twitch RTMP!
     vid_4k144 = VideoSettings(output_width=3840, output_height=2160, fps=144)
-    st_twitch = StreamSettings(service="Twitch", stream_width=0, stream_height=0, stream_fps=0)
-    assert st_twitch.resolved_resolution_fps(vid_4k144) == (1920, 1080, 60)
+    st_kick = StreamSettings(service="Kick", stream_width=0, stream_height=0, stream_fps=0)
+    assert st_kick.resolved_resolution_fps(vid_4k144) == (1920, 1080, 60)
 
     # YouTube allows up to 1440p60 when auto-capped
     st_yt = StreamSettings(service="YouTube - RTMPS", stream_width=0, stream_height=0, stream_fps=0)
     assert st_yt.resolved_resolution_fps(vid_4k144) == (2560, 1440, 60)
 
     # Explicit 720p60 stream overrides 4K recording cleanly
-    st_720 = StreamSettings(service="Twitch", stream_width=1280, stream_height=720, stream_fps=60)
+    st_720 = StreamSettings(service="Kick", stream_width=1280, stream_height=720, stream_fps=60)
     assert st_720.resolved_resolution_fps(vid_4k144) == (1280, 720, 60)
 
 
 def test_stream_optimizer_recommendations_advisor_and_local_ping() -> None:
-    rec_low = recommend_stream_settings(2.5, "Twitch")
-    assert rec_low.width == 854 and rec_low.fps == 30 and rec_low.video_bitrate_kbps <= 2200
+    # Kick upload tiers
+    rk_low = recommend_stream_settings(2.5, "Kick")
+    assert rk_low.preset_key == "kick_480p30" and rk_low.video_bitrate_kbps <= 2000
 
-    rec_mid = recommend_stream_settings(5.0, "Twitch")
-    assert rec_mid.width == 1280 and rec_mid.fps == 30 and 2500 <= rec_mid.video_bitrate_kbps <= 3500
+    rk_mid = recommend_stream_settings(5.0, "Kick")
+    assert rk_mid.preset_key == "kick_720p30" and 2500 <= rk_mid.video_bitrate_kbps <= 3500
 
-    rec_good = recommend_stream_settings(7.5, "Twitch")
-    assert rec_good.width == 1280 and rec_good.fps == 60 and 4000 <= rec_good.video_bitrate_kbps <= 4500
+    rk_720 = recommend_stream_settings(7.5, "Kick")
+    assert rk_720.preset_key == "kick_720p60" and 4000 <= rk_720.video_bitrate_kbps <= 4500
 
+    rk_safe = recommend_stream_settings(10.5, "Kick")
+    assert rk_safe.preset_key == "kick_1080p60_safe" and rk_safe.video_bitrate_kbps == 6000
+
+    rk_max = recommend_stream_settings(15.0, "Kick")
+    assert rk_max.preset_key == "kick_1080p60" and rk_max.video_bitrate_kbps == 8000
+
+    # Twitch & YouTube tiers
     rec_pro = recommend_stream_settings(15.0, "Twitch")
     assert rec_pro.video_bitrate_kbps == 6000 and rec_pro.fps == 60
 
     rec_yt = recommend_stream_settings(30.0, "YouTube - RTMPS")
     assert rec_yt.width == 2560 and rec_yt.height == 1440 and rec_yt.video_bitrate_kbps == 16000
 
-    rec_kick = recommend_stream_settings(15.0, "Kick")
-    assert rec_kick.video_bitrate_kbps == 8000
+    # Bitrate advisor checks for Kick & Twitch
+    sev_k1, _ = advise_bitrate(9500, 1920, 1080, 60, "Kick", 2, "cbr")
+    assert sev_k1 == "danger"
+    sev_k2, _ = advise_bitrate(6000, 1920, 1080, 60, "Kick", 2, "vbr")
+    assert sev_k2 == "danger"
+    sev_k3, msg_k3 = advise_bitrate(6000, 1920, 1080, 60, "Kick", 2, "cbr")
+    assert sev_k3 == "ok" and "Main CBR" in msg_k3
 
-    # Bitrate advisor checks
     sev, _ = advise_bitrate(7500, 1920, 1080, 60, "Twitch", 2, "cbr")
     assert sev == "danger"
     sev2, _ = advise_bitrate(4500, 1280, 720, 60, "Twitch", 4, "cbr")
     assert sev2 == "warn"
-    sev3, _ = advise_bitrate(4500, 1280, 720, 60, "Twitch", 2, "vbr")
-    assert sev3 == "warn"
     sev4, _ = advise_bitrate(4500, 1280, 720, 60, "Twitch", 2, "cbr")
     assert sev4 == "ok"
 
     # Preset application
     st = StreamSettings()
-    assert apply_stream_preset(st, "twitch_936p60") is True
-    assert st.stream_width == 1664 and st.stream_height == 936 and st.video_bitrate_kbps == 6000
+    assert apply_stream_preset(st, "kick_1080p60_safe") is True
+    assert st.stream_width == 1920 and st.stream_height == 1080 and st.video_bitrate_kbps == 6000
     assert len(TWITCH_INGEST_SERVERS) >= 10
-    assert len(STREAM_PRESETS) >= 7
+    assert len(STREAM_PRESETS) >= 10
 
     # Local TCP socket ping test (verifies ping_ingest_servers without needing internet)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -357,28 +383,30 @@ def test_stream_settings_ui_presets_advisor_and_persistence() -> None:
     proj = StudioProject.create_default()
     dlg = SettingsDialog(proj)
 
-    # Select Twitch 936p60 preset via dropdown
-    pi = dlg.stream_profile_combo.findData("twitch_936p60")
+    # Select Kick service + Kick Rock-Solid 1080p60 preset
+    dlg.stream_service.setCurrentText("Kick")
+    pi = dlg.stream_profile_combo.findData("kick_1080p60_safe")
     assert pi >= 0
     dlg.stream_profile_combo.setCurrentIndex(pi)
     assert dlg.stream_vbr.value() == 6000
-    assert dlg.stream_res_combo.currentData() == "1664x936"
+    assert dlg.stream_res_combo.currentData() == "1920x1080"
     assert dlg.stream_fps_combo.currentData() == 60
-    assert "Optimal CBR" in dlg.stream_advisor_lbl.text()
+    assert "Optimal Kick (H.264 Main CBR)" in dlg.stream_advisor_lbl.text()
 
-    # Over-bitrate triggers danger warning in advisor
+    # Over-bitrate triggers danger warning in advisor for Kick (>8000 kbps)
     dlg.stream_vbr.setValue(9500)
-    assert "exceeds Twitch" in dlg.stream_advisor_lbl.text()
+    assert "exceeds Kick" in dlg.stream_advisor_lbl.text()
 
-    # Clean valid key + save
-    dlg.stream_vbr.setValue(4500)
-    dlg.stream_key.setText("  live_my_stream_key \n")
-    dlg.stream_bw_test_cb.setChecked(True)
+    # Clean valid key + bare Kick URL normalized on save
+    dlg.stream_vbr.setValue(6000)
+    dlg.stream_url.setText("fa723fc1b171.global-contribute.live-video.net:443/app")
+    dlg.stream_key.setText("  sk_me-south-1_mykey \n")
     dlg._apply_and_accept()
 
-    assert proj.stream.stream_key == "live_my_stream_key"
-    assert proj.stream.video_bitrate_kbps == 4500
-    assert proj.stream.bandwidth_test_mode is True
+    assert proj.stream.service == "Kick"
+    assert proj.stream.server_url == "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app"
+    assert proj.stream.stream_key == "sk_me-south-1_mykey"
+    assert proj.stream.video_bitrate_kbps == 6000
     assert proj.stream.rate_control == "cbr"
     assert proj.stream.auto_reconnect is True
     assert proj.stream.low_latency is True

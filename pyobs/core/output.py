@@ -146,10 +146,15 @@ def _build_video_encoder_args(
             "-sc_threshold", "0",
             "-force_key_frames", f"expr:gte(t,n_forced*{kf_sec})",
         ]
+        if low_latency:
+            # Zero B-frames keeps Kick (Amazon IVS) & Twitch low-latency players stutter-free
+            args += ["-bf", "0"]
+
+    h264_profile = "main" if is_stream else "high"
 
     if codec in ("h264_nvenc", "hevc_nvenc"):
         if codec == "h264_nvenc":
-            args += ["-profile:v", "high"]
+            args += ["-profile:v", h264_profile]
         args += ["-preset", "p4", "-tune", "ll" if (is_stream and low_latency) else "hq"]
         if mode == "record" and crf is not None:
             args += [
@@ -173,7 +178,7 @@ def _build_video_encoder_args(
 
     if codec in ("h264_amf", "hevc_amf"):
         if codec == "h264_amf":
-            args += ["-profile:v", "high"]
+            args += ["-profile:v", h264_profile]
         args += ["-quality", "speed" if is_stream else "balanced"]
         if use_cbr:
             args += ["-rc", "cbr", "-filler_data", "true", "-enforce_hrd", "true"]
@@ -182,7 +187,7 @@ def _build_video_encoder_args(
 
     if codec in ("h264_qsv", "hevc_qsv"):
         if codec == "h264_qsv":
-            args += ["-profile:v", "high"]
+            args += ["-profile:v", h264_profile]
         args += ["-preset", "veryfast"]
         if is_stream:
             args += ["-strict_gop", "1", "-look_ahead", "0"]
@@ -191,13 +196,13 @@ def _build_video_encoder_args(
 
     if codec in ("h264_videotoolbox", "hevc_videotoolbox"):
         if codec == "h264_videotoolbox":
-            args += ["-profile:v", "high"]
+            args += ["-profile:v", h264_profile]
         args += ["-realtime", "true", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{buf_kbps}k"]
         return args
 
     # Software x264 / x265
     if codec == "libx264":
-        args += ["-profile:v", "high"]
+        args += ["-profile:v", h264_profile]
     args += ["-preset", preset]
     if mode == "record" and crf is not None and codec in ("libx264", "libx265"):
         args += [

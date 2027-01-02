@@ -53,6 +53,7 @@ from pyobs.models import (
     SourceType,
     StreamDestination,
     StudioProject,
+    normalize_server_url,
     sanitize_stream_key,
 )
 
@@ -71,10 +72,10 @@ SOURCE_CATALOG: List[Tuple[SourceType, str, str]] = [
 ]
 
 STREAM_SERVICES: Dict[str, str] = {
+    "Kick": "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app",
     "Twitch": "rtmp://live.twitch.tv/app",
     "YouTube - RTMPS": "rtmps://a.rtmps.youtube.com/live2",
     "YouTube - RTMP": "rtmp://a.rtmp.youtube.com/live2",
-    "Kick": "rtmps://fa723fc1b171.global-contribute.live-video.net/app",
     "Custom RTMP": "rtmp://localhost/live",
 }
 
@@ -1201,15 +1202,18 @@ class SettingsDialog(QDialog):
         if self._stream_opt_worker is not None and self._stream_opt_worker.isRunning():
             return
         svc = self.stream_service.currentText()
+        cur_url = self.stream_url.text().strip()
         self.btn_auto_optimize.setEnabled(False)
         self.btn_auto_optimize.setText("⏳ Testing upload & ingest ping...")
-        self.stream_advisor_lbl.setText("Running upload speed test & pinging regional Twitch servers (~3–5 sec)...")
+        self.stream_advisor_lbl.setText(f"Running upload speed test & pinging {svc} ingest server (~3–5 sec)...")
 
         class _OptThread(QThread):
             finished_report = pyqtSignal(object)
 
             def run(self_inner) -> None:
-                self_inner.finished_report.emit(run_stream_optimizer(service=svc, timeout=5.0))
+                self_inner.finished_report.emit(
+                    run_stream_optimizer(service=svc, timeout=5.0, current_server_url=cur_url)
+                )
 
         worker = _OptThread(self)
         self._stream_opt_worker = worker
@@ -1509,7 +1513,7 @@ class SettingsDialog(QDialog):
     def _apply_and_accept(self) -> None:
         st = self.project.stream
         st.service = self.stream_service.currentText()
-        st.server_url = self.stream_url.text().strip()
+        st.server_url = normalize_server_url(self.stream_url.text(), st.service)
         st.stream_key = sanitize_stream_key(self.stream_key.text(), st.server_url)
         st.stream_profile = str(self.stream_profile_combo.currentData() or "custom")
         st.stream_width, st.stream_height = self._parse_stream_res_combo()

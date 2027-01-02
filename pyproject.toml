@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "studio-one"
-version = "3.7.0"
+version = "3.7.1"
 description = "Studio One — Anti-UNSTABLE Strict CBR Broadcaster, Upload Speed & Ingest Optimizer, Auto-Reconnect, DXGI 240 FPS GPU Recorder, Chromium Browser Source, 3-Track Audio, 27-Voice STFT Changer & 30 Real Sounds"
 requires-python = ">=3.10"
 dependencies = [
