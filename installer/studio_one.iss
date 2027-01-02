@@ -2,7 +2,7 @@
 ; Produces release/Studio-One-Setup.exe (1-click per-user installer, no admin UAC required)
 
 #ifndef AppVersion
-  #define AppVersion "3.6.0"
+  #define AppVersion "3.7.0"
 #endif
 
 #define AppName "Studio One"

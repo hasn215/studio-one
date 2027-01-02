@@ -65,7 +65,7 @@ QUALITY_MODE_PRESETS: Dict[str, Dict[str, Any]] = {
         "output_height": 1080,
         "fps": 60,
         "rec_bitrate_kbps": 28000,
-        "stream_bitrate_kbps": 8000,
+        "stream_bitrate_kbps": 6000,
         "preset": "fast",
         "crf": 14,
         "sharp_scale": True,
@@ -78,7 +78,7 @@ QUALITY_MODE_PRESETS: Dict[str, Dict[str, Any]] = {
         "output_height": 1080,
         "fps": 60,
         "rec_bitrate_kbps": 16000,
-        "stream_bitrate_kbps": 6500,
+        "stream_bitrate_kbps": 6000,
         "preset": "veryfast",
         "crf": 17,
         "sharp_scale": True,
@@ -490,6 +490,22 @@ class SoundPadConfig:
         )
 
 
+def sanitize_stream_key(key: str, server_url: str = "") -> str:
+    """Clean pasted stream keys (strip spaces/newlines/accidental server URL prefix)."""
+    cleaned = "".join((key or "").split()).strip("/")
+    if not cleaned:
+        return ""
+    base = (server_url or "").strip().rstrip("/")
+    if base and cleaned.lower().startswith(base.lower() + "/"):
+        cleaned = cleaned[len(base) + 1 :].lstrip("/")
+    elif cleaned.lower().startswith(("rtmp://", "rtmps://")):
+        # User accidentally pasted full RTMP URL into the stream key field
+        parts = cleaned.rsplit("/", 1)
+        if len(parts) == 2 and parts[1]:
+            cleaned = parts[1]
+    return cleaned
+
+
 @dataclass
 class StreamDestination:
     id: str = field(default_factory=_new_id)
@@ -500,9 +516,10 @@ class StreamDestination:
     enabled: bool = True
 
     def full_rtmp_url(self) -> str:
-        base = self.server_url.rstrip("/")
-        if self.stream_key:
-            return f"{base}/{self.stream_key}"
+        base = (self.server_url or "").strip().rstrip("/")
+        key = sanitize_stream_key(self.stream_key, base)
+        if key:
+            return f"{base}/{key}"
         return base
 
     def to_dict(self) -> Dict[str, Any]:
@@ -623,17 +640,61 @@ class StreamSettings:
     service: str = "Twitch"
     server_url: str = "rtmp://live.twitch.tv/app"
     stream_key: str = ""
-    video_bitrate_kbps: int = 6000
+    video_bitrate_kbps: int = 4500
     audio_bitrate_kbps: int = 160
     preset: str = "veryfast"
     keyframe_interval_sec: int = 2
     auto_archive_stream: bool = False
     extra_destinations: List[StreamDestination] = field(default_factory=list)
+    # v3.7.0 Stream Stability & Performance settings
+    stream_profile: str = "twitch_720p60"   # preset key from STREAM_PRESETS or "custom"
+    stream_width: int = 0                   # 0 = Auto (capped <= 1920x1080 for RTMP stability)
+    stream_height: int = 0                  # 0 = Auto
+    stream_fps: int = 0                     # 0 = Auto (capped <= 60 FPS for RTMP stability)
+    encoder: str = "auto"                   # auto | h264_nvenc | h264_amf | h264_qsv | h264_videotoolbox | libx264
+    rate_control: str = "cbr"               # cbr (recommended for Twitch/YouTube/Kick) | vbr
+    low_latency: bool = True                # zero-latency tune + immediate FLV packet flush
+    auto_reconnect: bool = True             # auto-reconnect on network hiccups
+    reconnect_delay_sec: int = 3            # base delay before reconnecting
+    max_reconnects: int = 10                # max automatic reconnect attempts
+    bandwidth_test_mode: bool = False       # Twitch ?bandwidthtest=true dry run
+
+    def resolved_resolution_fps(self, video: VideoSettings) -> tuple[int, int, int]:
+        """Resolve safe streaming (width, height, fps), capping 1440p/4K/144FPS recording down for RTMP."""
+        if self.stream_width >= 320 and self.stream_height >= 180:
+            w, h = int(self.stream_width), int(self.stream_height)
+        else:
+            w, h = int(video.output_width), int(video.output_height)
+            # Standard RTMP platforms (Twitch/Kick) reject or destabilize above 1080p
+            is_youtube = "youtube" in (self.service or "").lower()
+            max_w, max_h = (2560, 1440) if is_youtube else (1920, 1080)
+            if w > max_w or h > max_h:
+                scale = min(max_w / float(w), max_h / float(h))
+                w = max(320, int(round(w * scale)))
+                h = max(180, int(round(h * scale)))
+        # Ensure even dimensions for YUV420p H.264
+        w = max(16, w - (w % 2))
+        h = max(16, h - (h % 2))
+
+        if self.stream_fps >= 15:
+            fps = min(60, int(self.stream_fps))
+        else:
+            fps = min(60, max(15, int(video.fps)))
+        return w, h, fps
 
     def full_rtmp_url(self) -> str:
-        base = self.server_url.rstrip("/")
-        if self.stream_key:
-            return f"{base}/{self.stream_key}"
+        base = (self.server_url or "").strip().rstrip("/")
+        key = sanitize_stream_key(self.stream_key, base)
+        if key:
+            url = f"{base}/{key}"
+            if (
+                self.bandwidth_test_mode
+                and "twitch" in (self.service or "").lower()
+                and "bandwidthtest=" not in url.lower()
+            ):
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}bandwidthtest=true"
+            return url
         return base
 
     def active_urls(self) -> List[str]:
@@ -643,7 +704,7 @@ class StreamSettings:
         has_valid_primary = (
             bool(primary)
             and primary.startswith(("rtmp://", "rtmps://", "srt://", "udp://"))
-            and (bool(self.stream_key.strip()) or is_custom)
+            and (bool(sanitize_stream_key(self.stream_key, self.server_url)) or is_custom)
         )
         if has_valid_primary:
             urls.append(primary)
@@ -665,7 +726,7 @@ class StreamSettings:
             service=data.get("service", "Twitch"),
             server_url=data.get("server_url", "rtmp://live.twitch.tv/app"),
             stream_key=data.get("stream_key", ""),
-            video_bitrate_kbps=int(data.get("video_bitrate_kbps", 6000)),
+            video_bitrate_kbps=int(data.get("video_bitrate_kbps", 4500)),
             audio_bitrate_kbps=int(data.get("audio_bitrate_kbps", 160)),
             preset=data.get("preset", "veryfast"),
             keyframe_interval_sec=int(data.get("keyframe_interval_sec", 2)),
@@ -673,6 +734,17 @@ class StreamSettings:
             extra_destinations=[
                 StreamDestination.from_dict(x) for x in data.get("extra_destinations", [])
             ],
+            stream_profile=str(data.get("stream_profile", "twitch_720p60")),
+            stream_width=int(data.get("stream_width", 0)),
+            stream_height=int(data.get("stream_height", 0)),
+            stream_fps=int(data.get("stream_fps", 0)),
+            encoder=str(data.get("encoder", "auto")),
+            rate_control=str(data.get("rate_control", "cbr")),
+            low_latency=bool(data.get("low_latency", True)),
+            auto_reconnect=bool(data.get("auto_reconnect", True)),
+            reconnect_delay_sec=max(1, int(data.get("reconnect_delay_sec", 3))),
+            max_reconnects=max(0, int(data.get("max_reconnects", 10))),
+            bandwidth_test_mode=bool(data.get("bandwidth_test_mode", False)),
         )
 
 

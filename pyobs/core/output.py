@@ -118,32 +118,86 @@ def _sanitize_filename(name: str) -> str:
 
 
 def _build_video_encoder_args(
-    mode: str, codec: str, preset: str, bitrate_kbps: int, crf: Optional[int], gop: int
+    mode: str,
+    codec: str,
+    preset: str,
+    bitrate_kbps: int,
+    crf: Optional[int],
+    gop: int,
+    rate_control: str = "cbr",
+    low_latency: bool = True,
+    keyframe_interval_sec: int = 2,
 ) -> List[str]:
-    """Return encoder-specific FFmpeg video flags for software and GPU hardware encoders."""
+    """Return encoder-specific FFmpeg video flags for software and GPU hardware encoders.
+
+    In ``stream`` mode, enforces strict CBR (with filler NAL units where supported),
+    locked 2-second keyframe cadence (no scene-cut drift), and tight VBV bufsize so
+    Twitch / YouTube / Kick ingest monitors stay rock-solid GREEN instead of UNSTABLE.
+    """
+    is_stream = mode == "stream"
+    use_cbr = is_stream and (rate_control or "cbr").lower() == "cbr"
+    buf_kbps = bitrate_kbps if use_cbr else bitrate_kbps * 2
+    kf_sec = max(1, int(keyframe_interval_sec))
+
     args = ["-c:v", codec, "-pix_fmt", "yuv420p", "-g", str(gop)]
+    if is_stream:
+        args += [
+            "-keyint_min", str(gop),
+            "-sc_threshold", "0",
+            "-force_key_frames", f"expr:gte(t,n_forced*{kf_sec})",
+        ]
 
     if codec in ("h264_nvenc", "hevc_nvenc"):
-        args += ["-preset", "p4", "-tune", "ll" if mode == "stream" else "hq"]
+        if codec == "h264_nvenc":
+            args += ["-profile:v", "high"]
+        args += ["-preset", "p4", "-tune", "ll" if (is_stream and low_latency) else "hq"]
         if mode == "record" and crf is not None:
-            args += ["-rc", "vbr", "-cq", str(max(12, min(32, int(crf)))), "-b:v", "0", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+            args += [
+                "-rc", "vbr", "-cq", str(max(12, min(32, int(crf)))),
+                "-b:v", "0", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k",
+            ]
         else:
-            args += ["-rc", "cbr", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+            args += [
+                "-rc", "cbr" if use_cbr else "vbr",
+                "-b:v", f"{bitrate_kbps}k",
+                "-maxrate", f"{bitrate_kbps}k",
+                "-bufsize", f"{buf_kbps}k",
+            ]
+            if is_stream:
+                args += ["-strict_gop", "1", "-forced-idr", "1", "-no-scenecut", "1", "-rc-lookahead", "0"]
+                if use_cbr:
+                    args += ["-cbr", "true"]
+                if low_latency:
+                    args += ["-zerolatency", "1"]
         return args
 
     if codec in ("h264_amf", "hevc_amf"):
-        args += ["-quality", "speed" if mode == "stream" else "balanced", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        if codec == "h264_amf":
+            args += ["-profile:v", "high"]
+        args += ["-quality", "speed" if is_stream else "balanced"]
+        if use_cbr:
+            args += ["-rc", "cbr", "-filler_data", "true", "-enforce_hrd", "true"]
+        args += ["-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{buf_kbps}k"]
         return args
 
     if codec in ("h264_qsv", "hevc_qsv"):
-        args += ["-preset", "veryfast", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        if codec == "h264_qsv":
+            args += ["-profile:v", "high"]
+        args += ["-preset", "veryfast"]
+        if is_stream:
+            args += ["-strict_gop", "1", "-look_ahead", "0"]
+        args += ["-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{buf_kbps}k"]
         return args
 
     if codec in ("h264_videotoolbox", "hevc_videotoolbox"):
-        args += ["-realtime", "true", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{bitrate_kbps * 2}k"]
+        if codec == "h264_videotoolbox":
+            args += ["-profile:v", "high"]
+        args += ["-realtime", "true", "-b:v", f"{bitrate_kbps}k", "-maxrate", f"{bitrate_kbps}k", "-bufsize", f"{buf_kbps}k"]
         return args
 
     # Software x264 / x265
+    if codec == "libx264":
+        args += ["-profile:v", "high"]
     args += ["-preset", preset]
     if mode == "record" and crf is not None and codec in ("libx264", "libx265"):
         args += [
@@ -155,15 +209,49 @@ def _build_video_encoder_args(
         args += [
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{bitrate_kbps * 2}k",
+            "-bufsize", f"{buf_kbps}k",
         ]
-    if mode == "stream" and codec == "libx264":
-        args += ["-tune", "zerolatency"]
+    if is_stream and codec == "libx264":
+        if low_latency:
+            args += ["-tune", "zerolatency"]
+        x264_opts = [f"keyint={gop}", f"min-keyint={gop}", "scenecut=0", "force-cfr=1"]
+        if use_cbr:
+            x264_opts.insert(0, "nal-hrd=cbr")
+        args += ["-x264-params", ":".join(x264_opts)]
     return args
 
 
+def _parse_ffmpeg_bitrate_kbps(raw: str) -> Optional[float]:
+    """Parse FFmpeg progress bitrate strings like '4512.3kbits/s' or '4.5Mbits/s'."""
+    txt = (raw or "").strip()
+    if not txt or txt.upper() == "N/A":
+        return None
+    low = txt.lower()
+    try:
+        if low.endswith("kbits/s"):
+            return max(0.0, float(low[:-7].strip()))
+        if low.endswith("mbits/s"):
+            return max(0.0, float(low[:-7].strip()) * 1000.0)
+        if low.endswith("bits/s"):
+            return max(0.0, float(low[:-6].strip()) / 1000.0)
+        return max(0.0, float(low))
+    except ValueError:
+        return None
+
+
+def _parse_ffmpeg_speed(raw: str) -> Optional[float]:
+    """Parse FFmpeg progress speed strings like '1.00x'."""
+    txt = (raw or "").strip().rstrip("xX").strip()
+    if not txt or txt.upper() == "N/A":
+        return None
+    try:
+        return max(0.0, float(txt))
+    except ValueError:
+        return None
+
+
 class FFmpegOutputPipeline:
-    """Feeds raw BGR24 video frames + s16le stereo PCM audio into a single FFmpeg process."""
+    """Feeds SIMD-converted YUV420p video (50% less pipe traffic) + s16le stereo PCM audio into FFmpeg."""
 
     def __init__(
         self,
@@ -183,6 +271,9 @@ class FFmpegOutputPipeline:
         crf: Optional[int] = None,
         realtime_pace: bool = True,
         audio_track_titles: Optional[List[str]] = None,
+        rate_control: str = "cbr",
+        low_latency: bool = True,
+        initial_frame: Optional[np.ndarray] = None,
     ):
         self.mode = mode
         self.target = target
@@ -200,6 +291,9 @@ class FFmpegOutputPipeline:
         self.crf = crf
         self.realtime_pace = bool(realtime_pace)
         self.audio_track_titles: List[str] = list(audio_track_titles) if audio_track_titles else ["Full Mix"]
+        self.rate_control = (rate_control or "cbr").lower()
+        self.low_latency = bool(low_latency)
+        self._initial_frame = initial_frame
 
         self._proc: Optional[subprocess.Popen] = None
         self._video_queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=60)
@@ -213,6 +307,7 @@ class FFmpegOutputPipeline:
         self._video_thread: Optional[threading.Thread] = None
         self._audio_threads: List[threading.Thread] = []
         self._stderr_thread: Optional[threading.Thread] = None
+        self._progress_thread: Optional[threading.Thread] = None
         self._stderr_tail: Deque[str] = deque(maxlen=25)
 
         self._audio_r_fds: List[Optional[int]] = [None] * len(self.audio_track_titles)
@@ -228,6 +323,101 @@ class FFmpegOutputPipeline:
         self.frames_written: int = 0
         self.dropped_frames: int = 0
         self.last_error: str = ""
+        self.last_cmd: List[str] = []
+
+        # Live streaming telemetry (populated via FFmpeg -progress pipe:1)
+        self.live_bitrate_kbps: float = 0.0
+        self.live_fps: float = 0.0
+        self.live_speed: float = 1.0
+        self.stream_health: str = "CONNECTING" if mode == "stream" else "OK"
+        self._last_progress_ts: float = 0.0
+
+    def _prepare_frame(self, frame_bgr: np.ndarray) -> np.ndarray:
+        if frame_bgr.shape[1] != self.width or frame_bgr.shape[0] != self.height:
+            interp = cv2.INTER_AREA if (self.width < frame_bgr.shape[1]) else cv2.INTER_LINEAR
+            frame_bgr = cv2.resize(frame_bgr, (self.width, self.height), interpolation=interp)
+        if not frame_bgr.flags["C_CONTIGUOUS"]:
+            frame_bgr = np.ascontiguousarray(frame_bgr)
+        return frame_bgr
+
+    def _build_ffmpeg_cmd(self, ffmpeg_bin: str, audio_uris: List[str]) -> List[str]:
+        n_tracks = len(audio_uris)
+        gop = max(self.fps, self.fps * self.keyframe_interval_sec)
+
+        cmd: List[str] = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-probesize", "32",
+            "-analyzeduration", "0",
+            "-thread_queue_size", "512",
+            "-f", "rawvideo",
+            "-pixel_format", "yuv420p",
+            "-video_size", f"{self.width}x{self.height}",
+            "-framerate", str(self.fps),
+            "-i", "pipe:0",
+        ]
+        for uri in audio_uris:
+            cmd += [
+                "-probesize", "32",
+                "-analyzeduration", "0",
+                "-thread_queue_size", "512",
+                "-f", "s16le",
+                "-ar", str(self.sample_rate),
+                "-ac", str(self.audio_channels),
+                "-i", uri,
+            ]
+
+        cmd += ["-map", "0:v:0"]
+        for idx in range(n_tracks):
+            cmd += ["-map", f"{idx + 1}:a:0"]
+        if n_tracks > 1:
+            for idx, title in enumerate(self.audio_track_titles):
+                cmd += [f"-metadata:s:a:{idx}", f"title={title}"]
+
+        cmd += _build_video_encoder_args(
+            self.mode,
+            self.video_codec,
+            self.preset,
+            self.video_bitrate_kbps,
+            self.crf,
+            gop,
+            rate_control=self.rate_control,
+            low_latency=self.low_latency,
+            keyframe_interval_sec=self.keyframe_interval_sec,
+        )
+
+        cmd += [
+            "-c:a", "aac",
+            "-b:a", f"{self.audio_bitrate_kbps}k",
+            "-ar", str(self.sample_rate),
+            "-ac", str(self.audio_channels),
+        ]
+
+        if self.mode == "stream":
+            low_target = self.target.lower()
+            is_ts = low_target.startswith(("srt://", "udp://"))
+            fmt = "mpegts" if is_ts else "flv"
+            cmd += [
+                "-max_muxing_queue_size", "1024",
+                "-fflags", "+nobuffer+flush_packets",
+                "-progress", "pipe:1",
+                "-nostats",
+            ]
+            if fmt == "flv":
+                cmd += ["-flvflags", "no_duration_filesize"]
+            if low_target.startswith(("rtmp://", "rtmps://")):
+                cmd += ["-tcp_nodelay", "1"]
+                if self.low_latency:
+                    cmd += ["-rtmp_buffer", "1000"]
+            cmd += ["-f", fmt, self.target]
+        else:
+            if self.container.lower() in ("mp4", "mov"):
+                cmd += ["-movflags", "+faststart"]
+            cmd.append(self.target)
+
+        return cmd
 
     def start(self) -> None:
         ffmpeg_bin = find_ffmpeg()
@@ -261,59 +451,15 @@ class FFmpegOutputPipeline:
                 audio_uris.append(f"tcp://127.0.0.1:{port}")
 
         pass_fds = tuple(pass_fds_list)
-        gop = max(self.fps, self.fps * self.keyframe_interval_sec)
-
-        cmd: List[str] = [
-            ffmpeg_bin,
-            "-y",
-            "-hide_banner",
-            "-loglevel", "warning",
-            "-thread_queue_size", "512",
-            "-f", "rawvideo",
-            "-pixel_format", "bgr24",
-            "-video_size", f"{self.width}x{self.height}",
-            "-framerate", str(self.fps),
-            "-i", "pipe:0",
-        ]
-        for uri in audio_uris:
-            cmd += [
-                "-thread_queue_size", "512",
-                "-f", "s16le",
-                "-ar", str(self.sample_rate),
-                "-ac", str(self.audio_channels),
-                "-i", uri,
-            ]
-
-        cmd += ["-map", "0:v:0"]
-        for idx in range(n_tracks):
-            cmd += ["-map", f"{idx + 1}:a:0"]
-        if n_tracks > 1:
-            for idx, title in enumerate(self.audio_track_titles):
-                cmd += [f"-metadata:s:a:{idx}", f"title={title}"]
-
-        cmd += _build_video_encoder_args(
-            self.mode, self.video_codec, self.preset, self.video_bitrate_kbps, self.crf, gop
-        )
-
-        cmd += [
-            "-c:a", "aac",
-            "-b:a", f"{self.audio_bitrate_kbps}k",
-            "-ar", str(self.sample_rate),
-        ]
-
-        if self.mode == "stream":
-            fmt = "mpegts" if self.target.lower().startswith(("srt://", "udp://")) else "flv"
-            cmd += ["-f", fmt, self.target]
-        else:
-            if self.container.lower() in ("mp4", "mov"):
-                cmd += ["-movflags", "+faststart"]
-            cmd.append(self.target)
+        cmd = self._build_ffmpeg_cmd(ffmpeg_bin, audio_uris)
+        self.last_cmd = list(cmd)
+        use_progress = self.mode == "stream"
 
         try:
             self._proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE if use_progress else subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 pass_fds=pass_fds,
                 bufsize=0,
@@ -350,15 +496,30 @@ class FFmpegOutputPipeline:
         self._running = True
         self._paused = False
         self._stop_video_event.clear()
-        self._latest_frame_arr = None
+        # Seed initial video frame before starting writer so A/V start at t=0.0s with zero RTMP skew!
+        if self._initial_frame is not None:
+            self._latest_frame_arr = self._prepare_frame(self._initial_frame)
+        elif self.mode == "stream" and self.realtime_pace:
+            self._latest_frame_arr = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        else:
+            self._latest_frame_arr = None
+
         self._start_time = time.perf_counter()
         self._paused_accum = 0.0
         self.frames_written = 0
         self.dropped_frames = 0
         self.last_error = ""
+        self.live_bitrate_kbps = 0.0
+        self.live_fps = 0.0
+        self.live_speed = 1.0
+        self.stream_health = "CONNECTING" if self.mode == "stream" else "OK"
+        self._last_progress_ts = 0.0
 
         self._stderr_thread = threading.Thread(target=self._stderr_reader, daemon=True)
         self._stderr_thread.start()
+        if use_progress:
+            self._progress_thread = threading.Thread(target=self._progress_reader, daemon=True)
+            self._progress_thread.start()
         self._video_thread = threading.Thread(target=self._video_writer, daemon=True)
         self._video_thread.start()
         self._audio_threads = []
@@ -373,14 +534,10 @@ class FFmpegOutputPipeline:
         if self._proc is not None and self._proc.poll() is not None:
             self._running = False
             return
-        if frame_bgr.shape[1] != self.width or frame_bgr.shape[0] != self.height:
-            interp = cv2.INTER_AREA if (self.width < frame_bgr.shape[1]) else cv2.INTER_LINEAR
-            frame_bgr = cv2.resize(frame_bgr, (self.width, self.height), interpolation=interp)
-        if not frame_bgr.flags["C_CONTIGUOUS"]:
-            frame_bgr = np.ascontiguousarray(frame_bgr)
+        frame_bgr = self._prepare_frame(frame_bgr)
 
         if self.realtime_pace:
-            # Zero-copy reference swap (avoids 6.2 MB tobytes() copy on compositor thread!)
+            # Zero-copy reference swap on compositor thread!
             with self._latest_frame_lock:
                 self._latest_frame_arr = frame_bgr
         else:
@@ -435,6 +592,12 @@ class FFmpegOutputPipeline:
                 winmm.timeBeginPeriod(1)
             except Exception:
                 winmm = None
+
+        # Identity cache: when realtime_pace repeats an unchanged frame (static screen or 30->60fps),
+        # skip cvtColor completely and pipe the cached YUV420p (I420) buffer at half the memory bandwidth!
+        cached_src_ref: Optional[np.ndarray] = None
+        cached_yuv: Optional[np.ndarray] = None
+
         try:
             if self.realtime_pace:
                 interval = 1.0 / float(self.fps)
@@ -444,7 +607,10 @@ class FFmpegOutputPipeline:
                         with self._latest_frame_lock:
                             frame = self._latest_frame_arr
                         if frame is not None:
-                            stdin.write(memoryview(frame))
+                            if frame is not cached_src_ref or cached_yuv is None:
+                                cached_yuv = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
+                                cached_src_ref = frame
+                            stdin.write(memoryview(cached_yuv))
                             self.frames_written += 1
                     next_tick += interval
                     now = time.perf_counter()
@@ -459,13 +625,16 @@ class FFmpegOutputPipeline:
                     item = self._video_queue.get()
                     if item is None:
                         break
-                    stdin.write(memoryview(item))
+                    yuv = cv2.cvtColor(item, cv2.COLOR_BGR2YUV_I420)
+                    stdin.write(memoryview(yuv))
                     self.frames_written += 1
         except (BrokenPipeError, OSError) as exc:
             if self._running:
                 self.last_error = f"Video pipe closed: {exc}"
             self._running = False
         finally:
+            cached_src_ref = None
+            cached_yuv = None
             if winmm is not None:
                 try:
                     winmm.timeEndPeriod(1)
@@ -530,6 +699,75 @@ class FFmpegOutputPipeline:
                 except Exception:
                     pass
                 self._audio_tcp_servers[idx] = None
+
+    def _consume_progress_line(self, line: str) -> None:
+        """Update live telemetry from a single FFmpeg `-progress pipe:1` key=value line."""
+        if "=" not in line:
+            return
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key == "bitrate":
+            kbps = _parse_ffmpeg_bitrate_kbps(val)
+            if kbps is not None:
+                self.live_bitrate_kbps = kbps
+        elif key == "fps":
+            try:
+                self.live_fps = max(0.0, float(val))
+            except ValueError:
+                pass
+        elif key == "speed":
+            spd = _parse_ffmpeg_speed(val)
+            if spd is not None:
+                self.live_speed = spd
+        elif key == "progress":
+            self._last_progress_ts = time.perf_counter()
+            self._recompute_stream_health()
+
+    def _recompute_stream_health(self) -> None:
+        if self.mode != "stream":
+            self.stream_health = "OK"
+            return
+        elapsed = self.elapsed_seconds
+        if elapsed < 2.5 and self.live_bitrate_kbps <= 0.0:
+            self.stream_health = "CONNECTING"
+            return
+        total = max(1, self.frames_written + self.dropped_frames)
+        drop_ratio = self.dropped_frames / float(total)
+        target_total = float(self.video_bitrate_kbps + self.audio_bitrate_kbps)
+        br_ok = True
+        br_warn = False
+        if self.live_bitrate_kbps > 0.0 and target_total > 0.0:
+            ratio = self.live_bitrate_kbps / target_total
+            if ratio < 0.50 or ratio > 1.45:
+                br_ok = False
+                br_warn = True
+            elif ratio < 0.72 or ratio > 1.30:
+                br_warn = True
+
+        if self.live_speed >= 0.96 and drop_ratio < 0.015 and br_ok and not br_warn:
+            self.stream_health = "EXCELLENT"
+        elif self.live_speed >= 0.88 and drop_ratio < 0.05 and br_ok:
+            self.stream_health = "GOOD"
+        else:
+            self.stream_health = "UNSTABLE"
+
+    def _progress_reader(self) -> None:
+        if self._proc is None or self._proc.stdout is None:
+            return
+        try:
+            for raw_line in self._proc.stdout:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line:
+                    self._consume_progress_line(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                if self._proc is not None and self._proc.stdout is not None:
+                    self._proc.stdout.close()
+            except Exception:
+                pass
 
     def _stderr_reader(self) -> None:
         if self._proc is None or self._proc.stderr is None:
@@ -632,13 +870,15 @@ class FFmpegOutputPipeline:
                 self.last_error = self._stderr_tail[-1]
             self._proc = None
 
+        if self._progress_thread is not None and self._progress_thread.is_alive():
+            self._progress_thread.join(timeout=1.0)
         if self._stderr_thread is not None and self._stderr_thread.is_alive():
             self._stderr_thread.join(timeout=1.0)
         return rc
 
 
 class OutputManager:
-    """Coordinates Local Recording, Multi-RTMP Restreaming, Virtual Camera, and optional stream auto-archiving."""
+    """Coordinates Local Recording, Multi-RTMP Restreaming (with Auto-Reconnect & Live Health), and Virtual Camera."""
 
     def __init__(self, compositor: SceneCompositor, mixer: AudioMixer):
         from pyobs.core.virtual_cam import VirtualCameraOutput
@@ -653,7 +893,15 @@ class OutputManager:
         self.last_recording_path: str = ""
         self.last_error: str = ""
 
-    def start_virtual_cam(self, video: VideoSettings) -> Tuple[bool, str]:
+        # Auto-reconnect state for live RTMP streams
+        self._stream_wanted: bool = False
+        self._stream_cfg: Optional[tuple[VideoSettings, StreamSettings, AudioSettings]] = None
+        self._reconnecting: bool = False
+        self._reconnect_attempt: int = 0
+        self._reconnect_stop_event = threading.Event()
+        self._reconnect_thread: Optional[threading.Thread] = None
+
+    def start_virtual_cam(self, video: VideoSettings) -> tuple[bool, str]:
         with self._lock:
             if self.virtual_cam.is_running:
                 return True, f"Virtual Camera LIVE ({self.virtual_cam.device_name})"
@@ -732,6 +980,12 @@ class OutputManager:
                 else ["Full Mix"]
             )
 
+            prog_frame = None
+            try:
+                prog_frame, _ = self.compositor.get_latest_frames()
+            except Exception:
+                prog_frame = None
+
             pipeline = FFmpegOutputPipeline(
                 mode="record",
                 target=out_path,
@@ -747,6 +1001,7 @@ class OutputManager:
                 container=rec.container,
                 crf=rec.crf,
                 audio_track_titles=track_titles,
+                initial_frame=prog_frame,
             )
             pipeline.start()
             self._recorder = pipeline
@@ -779,6 +1034,64 @@ class OutputManager:
                 return self._recorder.is_paused
             return False
 
+    def _resolve_stream_codec(self, stream: StreamSettings) -> str:
+        chosen = (getattr(stream, "encoder", "auto") or "auto").strip()
+        if chosen in ("auto", ""):
+            return detect_best_encoder(prefer_hevc=False)
+        return chosen
+
+    def _launch_stream_pipelines(
+        self,
+        video: VideoSettings,
+        stream: StreamSettings,
+        audio: AudioSettings,
+    ) -> List[str]:
+        urls = stream.active_urls()
+        if not urls:
+            raise ValueError("Please configure at least one valid RTMP/RTMPS URL and stream key in Settings → Stream.")
+
+        stream_w, stream_h, stream_fps = stream.resolved_resolution_fps(video)
+        stream_codec = self._resolve_stream_codec(stream)
+        prog_frame = None
+        try:
+            prog_frame, _ = self.compositor.get_latest_frames()
+        except Exception:
+            prog_frame = None
+
+        started: List[FFmpegOutputPipeline] = []
+        try:
+            for url in urls:
+                pipeline = FFmpegOutputPipeline(
+                    mode="stream",
+                    target=url,
+                    width=stream_w,
+                    height=stream_h,
+                    fps=stream_fps,
+                    sample_rate=audio.sample_rate,
+                    audio_channels=audio.channels,
+                    video_codec=stream_codec,
+                    preset=stream.preset,
+                    video_bitrate_kbps=stream.video_bitrate_kbps,
+                    audio_bitrate_kbps=stream.audio_bitrate_kbps,
+                    keyframe_interval_sec=stream.keyframe_interval_sec,
+                    rate_control=getattr(stream, "rate_control", "cbr"),
+                    low_latency=getattr(stream, "low_latency", True),
+                    initial_frame=prog_frame,
+                )
+                pipeline.start()
+                self.compositor.add_program_callback(pipeline.push_video_frame)
+                self.mixer.add_pcm_callback(pipeline.push_audio_pcm)
+                started.append(pipeline)
+        except Exception:
+            for p in started:
+                self.compositor.remove_program_callback(p.push_video_frame)
+                self.mixer.remove_pcm_callback(p.push_audio_pcm)
+                p.stop()
+            raise
+
+        self._streamers = started
+        return urls
+
     def start_streaming(
         self,
         video: VideoSettings,
@@ -791,40 +1104,13 @@ class OutputManager:
             if self.is_streaming:
                 return [s.target for s in self._streamers]
 
-            urls = stream.active_urls()
-            if not urls:
-                raise ValueError("Please configure at least one valid RTMP/RTMPS URL and stream key in Settings → Stream.")
+            self._reconnect_stop_event.clear()
+            self._reconnecting = False
+            self._reconnect_attempt = 0
 
-            stream_codec = detect_best_encoder(prefer_hevc=False)
-            started: List[FFmpegOutputPipeline] = []
-            try:
-                for url in urls:
-                    pipeline = FFmpegOutputPipeline(
-                        mode="stream",
-                        target=url,
-                        width=video.output_width,
-                        height=video.output_height,
-                        fps=video.fps,
-                        sample_rate=audio.sample_rate,
-                        audio_channels=audio.channels,
-                        video_codec=stream_codec,
-                        preset=stream.preset,
-                        video_bitrate_kbps=stream.video_bitrate_kbps,
-                        audio_bitrate_kbps=stream.audio_bitrate_kbps,
-                        keyframe_interval_sec=stream.keyframe_interval_sec,
-                    )
-                    pipeline.start()
-                    self.compositor.add_program_callback(pipeline.push_video_frame)
-                    self.mixer.add_pcm_callback(pipeline.push_audio_pcm)
-                    started.append(pipeline)
-            except Exception:
-                for p in started:
-                    self.compositor.remove_program_callback(p.push_video_frame)
-                    self.mixer.remove_pcm_callback(p.push_audio_pcm)
-                    p.stop()
-                raise
-
-            self._streamers = started
+            urls = self._launch_stream_pipelines(video, stream, audio)
+            self._stream_wanted = True
+            self._stream_cfg = (video, stream, audio)
 
             self._stream_archive_path = ""
             if stream.auto_archive_stream and rec is not None and not self.is_recording:
@@ -832,12 +1118,60 @@ class OutputManager:
 
             return urls
 
+    def _schedule_auto_reconnect(self) -> None:
+        with self._lock:
+            if not self._stream_wanted or self._reconnecting or self._stream_cfg is None:
+                return
+            _video, stream, _audio = self._stream_cfg
+            if not getattr(stream, "auto_reconnect", True):
+                return
+            max_r = max(0, int(getattr(stream, "max_reconnects", 10)))
+            if self._reconnect_attempt >= max_r:
+                self._stream_wanted = False
+                return
+            self._reconnecting = True
+            self._reconnect_attempt += 1
+            attempt = self._reconnect_attempt
+            base_delay = max(1, int(getattr(stream, "reconnect_delay_sec", 3)))
+            wait_sec = min(15.0, float(base_delay * min(attempt, 4)))
+
+            def _worker() -> None:
+                if self._reconnect_stop_event.wait(wait_sec):
+                    with self._lock:
+                        self._reconnecting = False
+                    return
+                with self._lock:
+                    if not self._stream_wanted or self._stream_cfg is None:
+                        self._reconnecting = False
+                        return
+                    v_cfg, s_cfg, a_cfg = self._stream_cfg
+                    self._cleanup_dead_streamers()
+                    try:
+                        self._launch_stream_pipelines(v_cfg, s_cfg, a_cfg)
+                        self._reconnecting = False
+                    except Exception as exc:
+                        self.last_error = f"Reconnect attempt {attempt} failed: {exc}"
+                        self._reconnecting = False
+
+            t = threading.Thread(target=_worker, daemon=True)
+            self._reconnect_thread = t
+            t.start()
+
     def stop_streaming(self) -> Optional[str]:
         with self._lock:
+            self._stream_wanted = False
+            self._reconnecting = False
+            self._reconnect_attempt = 0
+            self._reconnect_stop_event.set()
+            rec_thread = self._reconnect_thread
+            self._reconnect_thread = None
             streams = list(self._streamers)
             self._streamers = []
             archive_path = self._stream_archive_path
             self._stream_archive_path = ""
+
+        if rec_thread is not None and rec_thread.is_alive():
+            rec_thread.join(timeout=2.0)
 
         for st in streams:
             self.compositor.remove_program_callback(st.push_video_frame)
@@ -849,6 +1183,11 @@ class OutputManager:
         if archive_path and self.is_recording:
             return self.stop_recording()
         return None
+
+    @property
+    def is_reconnecting(self) -> bool:
+        with self._lock:
+            return self._reconnecting or (self._stream_wanted and not self.is_streaming)
 
     @property
     def active_stream_count(self) -> int:
@@ -868,7 +1207,7 @@ class OutputManager:
     @property
     def is_streaming(self) -> bool:
         with self._lock:
-            return any(s.is_running for s in self._streamers)
+            return any(s.is_running for s in self._streamers) or self._reconnecting
 
     @property
     def recording_elapsed(self) -> float:
@@ -891,18 +1230,95 @@ class OutputManager:
                 total += s.dropped_frames
         return total
 
-    def check_errors(self) -> Optional[str]:
+    def get_stream_telemetry(self) -> dict:
+        """Return live streaming telemetry for the UI health HUD and stats panel."""
         with self._lock:
-            for st in self._streamers:
-                if not st.is_running and st.last_error:
-                    err = f"Stream stopped: {st.last_error}"
-                    st.last_error = ""
-                    return err
-            if self._recorder is not None and not self._recorder.is_running and self._recorder.last_error:
-                err = f"Recording stopped: {self._recorder.last_error}"
+            running = [s for s in self._streamers if s.is_running]
+            max_r = int(getattr(self._stream_cfg[1], "max_reconnects", 10)) if self._stream_cfg else 10
+            if self._reconnecting:
+                return {
+                    "is_streaming": True,
+                    "is_reconnecting": True,
+                    "reconnect_attempt": self._reconnect_attempt,
+                    "max_reconnects": max_r,
+                    "health": "RECONNECTING",
+                    "bitrate_kbps": 0.0,
+                    "target_bitrate_kbps": int(self._stream_cfg[1].video_bitrate_kbps) if self._stream_cfg else 0,
+                    "fps": 0.0,
+                    "speed": 0.0,
+                    "dropped_frames": 0,
+                    "elapsed_seconds": 0.0,
+                    "encoder": "",
+                    "resolution": "",
+                    "active_count": 0,
+                }
+            if not running:
+                return {
+                    "is_streaming": False,
+                    "is_reconnecting": False,
+                    "reconnect_attempt": 0,
+                    "max_reconnects": max_r,
+                    "health": "OFFLINE",
+                    "bitrate_kbps": 0.0,
+                    "target_bitrate_kbps": 0,
+                    "fps": 0.0,
+                    "speed": 0.0,
+                    "dropped_frames": 0,
+                    "elapsed_seconds": 0.0,
+                    "encoder": "",
+                    "resolution": "",
+                    "active_count": 0,
+                }
+            primary = running[0]
+            return {
+                "is_streaming": True,
+                "is_reconnecting": False,
+                "reconnect_attempt": self._reconnect_attempt,
+                "max_reconnects": max_r,
+                "health": primary.stream_health,
+                "bitrate_kbps": primary.live_bitrate_kbps,
+                "target_bitrate_kbps": primary.video_bitrate_kbps,
+                "fps": primary.live_fps or float(primary.fps),
+                "speed": primary.live_speed,
+                "dropped_frames": sum(s.dropped_frames for s in running),
+                "elapsed_seconds": primary.elapsed_seconds,
+                "encoder": primary.video_codec,
+                "resolution": f"{primary.width}x{primary.height}@{primary.fps}",
+                "active_count": len(running),
+            }
+
+    def check_errors(self) -> Optional[str]:
+        trigger_reconnect = False
+        err_msg: Optional[str] = None
+        with self._lock:
+            dead_streamers = [st for st in self._streamers if not st.is_running]
+            if dead_streamers:
+                for st in dead_streamers:
+                    if st.last_error:
+                        err_msg = f"Stream disconnected: {st.last_error}"
+                        st.last_error = ""
+                self._cleanup_dead_streamers()
+                if not self._streamers and self._stream_wanted and self._stream_cfg is not None:
+                    stream = self._stream_cfg[1]
+                    max_r = max(0, int(getattr(stream, "max_reconnects", 10)))
+                    if getattr(stream, "auto_reconnect", True) and self._reconnect_attempt < max_r:
+                        trigger_reconnect = True
+                        err_msg = (
+                            f"Connection hiccup detected — auto-reconnecting "
+                            f"({self._reconnect_attempt + 1}/{max_r})..."
+                        )
+                    else:
+                        self._stream_wanted = False
+                        if not err_msg:
+                            err_msg = "Stream disconnected (max reconnect attempts reached)"
+
+            if err_msg is None and self._recorder is not None and not self._recorder.is_running and self._recorder.last_error:
+                err_msg = f"Recording stopped: {self._recorder.last_error}"
                 self._recorder.last_error = ""
-                return err
-        return None
+
+        if trigger_reconnect:
+            self._schedule_auto_reconnect()
+        return err_msg
 
     def shutdown(self) -> None:
         self.stop_virtual_cam()

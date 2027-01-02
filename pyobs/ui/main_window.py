@@ -1663,7 +1663,7 @@ class MainWindow(QMainWindow):
                 return
             self.btn_stream.setEnabled(False)
             self.btn_stream.setText("⏳ Ending...")
-            self._set_status("Ending live stream...")
+            self._set_status("Ending live stream cleanly...")
 
             def _done(archived: str) -> None:
                 self.btn_stream.setEnabled(True)
@@ -1683,14 +1683,27 @@ class MainWindow(QMainWindow):
         if not find_ffmpeg():
             QMessageBox.critical(self, "FFmpeg Missing", "FFmpeg is required to stream.")
             return
+        from pyobs.models import sanitize_stream_key
+
+        self.project.stream.stream_key = sanitize_stream_key(
+            self.project.stream.stream_key, self.project.stream.server_url
+        )
         if not self.project.stream.active_urls():
             self._switch_page(6)
             self._set_status("Enter your Twitch/YouTube stream key under Settings → Live Streaming")
             return
         try:
-            urls = self.outputs.start_streaming(self.project.video, self.project.stream, self.project.audio, rec=self.project.recording)
+            save_project(self.project)
+            urls = self.outputs.start_streaming(
+                self.project.video, self.project.stream, self.project.audio, rec=self.project.recording
+            )
             self._update_output_buttons()
-            self._set_status(f"LIVE on {len(urls)} stream destination(s)")
+            sw, sh, sfps = self.project.stream.resolved_resolution_fps(self.project.video)
+            bw_tag = " [BANDWIDTH TEST]" if self.project.stream.bandwidth_test_mode else ""
+            rc_lbl = (self.project.stream.rate_control or "cbr").upper()
+            self._set_status(
+                f"LIVE{bw_tag} • {sw}x{sh}@{sfps} • {self.project.stream.video_bitrate_kbps} kbps {rc_lbl} • {len(urls)} destination(s)"
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Streaming Error", str(exc))
 
@@ -1767,8 +1780,11 @@ class MainWindow(QMainWindow):
             self.btn_pause_rec.setVisible(False)
 
         if self.outputs.is_streaming:
-            cnt = self.outputs.active_stream_count
-            self.btn_stream.setText(f"⏹  End Live ({cnt})" if cnt > 1 else "⏹  End Live")
+            if self.outputs.is_reconnecting:
+                self.btn_stream.setText("⏹  Cancel Reconnect")
+            else:
+                cnt = self.outputs.active_stream_count
+                self.btn_stream.setText(f"⏹  End Live ({cnt})" if cnt > 1 else "⏹  End Live")
             self._set_btn_object_name(self.btn_stream, "primaryStreamBtnActive")
         else:
             self.btn_stream.setText("📡  Go Live")
@@ -1978,14 +1994,46 @@ class MainWindow(QMainWindow):
             self._update_output_buttons()
             self._set_status(err)
 
-        if self.outputs.is_streaming:
-            live_mode = "live"
-            live_txt = f"● LIVE {_format_hms(self.outputs.streaming_elapsed)}"
-            live_css = "color: #4ade80; font-size: 11px; font-weight: 800; background: transparent;"
+        tel = self.outputs.get_stream_telemetry()
+        if tel["is_streaming"]:
+            health = tel["health"]
+            if tel["is_reconnecting"]:
+                live_mode = "reconnecting"
+                live_txt = f"↻ RECONNECTING ({tel['reconnect_attempt']}/{tel['max_reconnects']})"
+                live_css = "color: #fbbf24; font-size: 11px; font-weight: 800; background: transparent;"
+                live_tip = "Internet hiccup detected — Studio One is automatically reconnecting your stream."
+            else:
+                hms = _format_hms(tel["elapsed_seconds"])
+                br = tel["bitrate_kbps"]
+                br_str = f" • {br:.0f} kbps" if br > 0 else ""
+                fps_str = f" • {tel['fps']:.0f} fps" if tel["fps"] > 0 else ""
+                if health == "EXCELLENT":
+                    live_mode = "excellent"
+                    live_txt = f"● LIVE {hms}{br_str}{fps_str} • STABLE"
+                    live_css = "color: #4ade80; font-size: 11px; font-weight: 800; background: transparent;"
+                elif health == "GOOD":
+                    live_mode = "good"
+                    live_txt = f"● LIVE {hms}{br_str}{fps_str} • GOOD"
+                    live_css = "color: #a3e635; font-size: 11px; font-weight: 800; background: transparent;"
+                elif health == "CONNECTING":
+                    live_mode = "connecting"
+                    live_txt = f"● LIVE {hms} • CONNECTING..."
+                    live_css = "color: #60a5fa; font-size: 11px; font-weight: 800; background: transparent;"
+                else:
+                    live_mode = "unstable"
+                    live_txt = f"⚠ LIVE {hms}{br_str} • UNSTABLE"
+                    live_css = "color: #f97316; font-size: 11px; font-weight: 800; background: transparent;"
+                live_tip = (
+                    f"Stream Health: {health}\n"
+                    f"Resolution: {tel['resolution']}  •  Encoder: {tel['encoder']}\n"
+                    f"Live Bitrate: {br:.0f} / {tel['target_bitrate_kbps']} kbps  •  Speed: {tel['speed']:.2f}x\n"
+                    f"Dropped Frames: {tel['dropped_frames']}"
+                )
         else:
             live_mode = "off"
             live_txt = "● OFFLINE"
             live_css = "color: #6b7285; font-size: 11px; font-weight: 700; background: transparent;"
+            live_tip = "Click 'Go Live' to start streaming (strict CBR + Auto-Reconnect enabled)"
 
         if getattr(self, "_last_live_txt", None) != live_txt:
             self._last_live_txt = live_txt
@@ -1993,6 +2041,10 @@ class MainWindow(QMainWindow):
         if getattr(self, "_last_live_mode", None) != live_mode:
             self._last_live_mode = live_mode
             self.lbl_live.setStyleSheet(live_css)
+            self._update_output_buttons()
+        if getattr(self, "_last_live_tip", None) != live_tip:
+            self._last_live_tip = live_tip
+            self.lbl_live.setToolTip(live_tip)
 
         if self.outputs.is_recording:
             paused = self.outputs.is_recording_paused
@@ -2034,7 +2086,13 @@ class MainWindow(QMainWindow):
             if visible and page_idx == 6:
                 v = self.project.video
                 urls = self.project.stream.active_urls()
-                rtmp_txt = f"{len(urls)} active RTMP target(s): {self.project.stream.service}"
+                if tel["is_streaming"]:
+                    rtmp_txt = (
+                        f"LIVE ({tel['health']}) • {tel['bitrate_kbps']:.0f} kbps • "
+                        f"{tel['resolution']} • {tel['encoder']}"
+                    )
+                else:
+                    rtmp_txt = f"{len(urls)} configured RTMP target(s): {self.project.stream.service}"
                 self.stats_panel.update_stats(
                     self.compositor.actual_fps,
                     self.compositor.render_ms,

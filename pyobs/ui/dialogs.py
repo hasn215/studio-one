@@ -7,7 +7,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QKeySequence, QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -38,6 +39,12 @@ from PyQt6.QtWidgets import (
 
 from pyobs.core.filters import apply_filters
 from pyobs.core.sources import ScreenCaptureSource, create_source_backend
+from pyobs.core.stream_optimizer import (
+    STREAM_PRESETS,
+    TWITCH_INGEST_SERVERS,
+    advise_bitrate,
+    run_stream_optimizer,
+)
 from pyobs.models import (
     QUALITY_MODE_PRESETS,
     FilterConfig,
@@ -46,6 +53,7 @@ from pyobs.models import (
     SourceType,
     StreamDestination,
     StudioProject,
+    sanitize_stream_key,
 )
 
 SOURCE_CATALOG: List[Tuple[SourceType, str, str]] = [
@@ -902,10 +910,52 @@ class SettingsDialog(QDialog):
         root.addWidget(buttons)
 
     def _build_stream_tab(self) -> None:
+        self._stream_opt_worker: Optional[QThread] = None
+        outer = QWidget()
+        outer_lay = QVBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         tab = QWidget()
         lay = QVBoxLayout(tab)
-        form = QFormLayout()
+        lay.setSpacing(10)
         st = self.project.stream
+
+        # Top quick-optimize banner
+        opt_box = QGroupBox("Recommended Stream Setup & Auto-Optimizer (Fixes Twitch UNSTABLE)")
+        opt_lay = QVBoxLayout(opt_box)
+        opt_row = QHBoxLayout()
+
+        self.stream_profile_combo = QComboBox()
+        for key, cfg in STREAM_PRESETS.items():
+            self.stream_profile_combo.addItem(cfg["label"], key)
+        self.stream_profile_combo.addItem("Custom Settings", "custom")
+        pi = self.stream_profile_combo.findData(st.stream_profile)
+        self.stream_profile_combo.setCurrentIndex(pi if pi >= 0 else self.stream_profile_combo.count() - 1)
+        self.stream_profile_combo.currentIndexChanged.connect(self._on_stream_preset_selected)
+
+        self.btn_auto_optimize = QPushButton("⚡ Auto-Optimize (Speed & Ping Test)")
+        self.btn_auto_optimize.setToolTip(
+            "Measures your real upload speed and pings Twitch regional servers to pick the safest bitrate & closest ingest"
+        )
+        self.btn_auto_optimize.clicked.connect(self._run_stream_auto_optimize)
+
+        opt_row.addWidget(self.stream_profile_combo, 1)
+        opt_row.addWidget(self.btn_auto_optimize)
+        opt_lay.addLayout(opt_row)
+
+        self.stream_advisor_lbl = QLabel("")
+        self.stream_advisor_lbl.setWordWrap(True)
+        self.stream_advisor_lbl.setStyleSheet(
+            "padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;"
+        )
+        opt_lay.addWidget(self.stream_advisor_lbl)
+        lay.addWidget(opt_box)
+
+        form = QFormLayout()
+        form.setSpacing(8)
 
         self.stream_service = QComboBox()
         for name in STREAM_SERVICES:
@@ -914,10 +964,16 @@ class SettingsDialog(QDialog):
         if idx >= 0:
             self.stream_service.setCurrentIndex(idx)
 
+        self.stream_ingest = QComboBox()
+        for iname, iurl in TWITCH_INGEST_SERVERS:
+            self.stream_ingest.addItem(iname, iurl)
+        ing_idx = self.stream_ingest.findData(st.server_url)
+        if ing_idx >= 0:
+            self.stream_ingest.setCurrentIndex(ing_idx)
+        self.stream_ingest.currentIndexChanged.connect(self._on_twitch_ingest_changed)
+
         self.stream_url = QLineEdit(st.server_url)
-        self.stream_service.currentTextChanged.connect(
-            lambda svc: self.stream_url.setText(STREAM_SERVICES.get(svc, self.stream_url.text()))
-        )
+        self.stream_service.currentTextChanged.connect(self._on_stream_service_changed)
 
         key_row = QHBoxLayout()
         self.stream_key = QLineEdit(st.stream_key)
@@ -934,11 +990,37 @@ class SettingsDialog(QDialog):
         key_row.addWidget(self.stream_key, 1)
         key_row.addWidget(show_btn)
 
+        # Independent Stream Resolution & FPS (prevents 4K/144fps recording from breaking Twitch!)
+        self.stream_res_combo = QComboBox()
+        res_choices = [
+            ("Auto (Safe RTMP cap ≤ 1080p)", "0x0"),
+            ("1920x1080 (Full HD 1080p)", "1920x1080"),
+            ("1664x936 (936p Crisp Sweet-Spot)", "1664x936"),
+            ("1280x720 (720p Rock-Solid)", "1280x720"),
+            ("854x480 (480p Low Bandwidth)", "854x480"),
+            ("2560x1440 (1440p YouTube QHD)", "2560x1440"),
+        ]
+        for lbl, dims in res_choices:
+            self.stream_res_combo.addItem(lbl, dims)
+        ri = self.stream_res_combo.findData(f"{st.stream_width}x{st.stream_height}")
+        if ri >= 0:
+            self.stream_res_combo.setCurrentIndex(ri)
+        self.stream_res_combo.currentIndexChanged.connect(self._update_stream_advisor)
+
+        self.stream_fps_combo = QComboBox()
+        for lbl, val in [("Auto (Safe RTMP cap ≤ 60 FPS)", 0), ("60 FPS", 60), ("30 FPS", 30)]:
+            self.stream_fps_combo.addItem(lbl, val)
+        fi = self.stream_fps_combo.findData(st.stream_fps)
+        if fi >= 0:
+            self.stream_fps_combo.setCurrentIndex(fi)
+        self.stream_fps_combo.currentIndexChanged.connect(self._update_stream_advisor)
+
         self.stream_vbr = QSpinBox()
-        self.stream_vbr.setRange(1000, 30000)
-        self.stream_vbr.setSingleStep(500)
+        self.stream_vbr.setRange(800, 30000)
+        self.stream_vbr.setSingleStep(250)
         self.stream_vbr.setSuffix(" kbps")
         self.stream_vbr.setValue(st.video_bitrate_kbps)
+        self.stream_vbr.valueChanged.connect(self._update_stream_advisor)
 
         self.stream_abr = QComboBox()
         for br in (96, 128, 160, 192, 256, 320):
@@ -946,6 +1028,28 @@ class SettingsDialog(QDialog):
         ai = self.stream_abr.findData(st.audio_bitrate_kbps)
         if ai >= 0:
             self.stream_abr.setCurrentIndex(ai)
+
+        self.stream_encoder = QComboBox()
+        for lbl, code in (
+            ("Auto (Fastest GPU NVENC/AMF/QSV → x264)", "auto"),
+            ("NVIDIA NVENC H.264 (GPU)", "h264_nvenc"),
+            ("AMD AMF H.264 (GPU)", "h264_amf"),
+            ("Intel QuickSync H.264 (GPU)", "h264_qsv"),
+            ("Apple VideoToolbox H.264 (GPU)", "h264_videotoolbox"),
+            ("Software x264 (CPU)", "libx264"),
+        ):
+            self.stream_encoder.addItem(lbl, code)
+        ei = self.stream_encoder.findData(st.encoder)
+        if ei >= 0:
+            self.stream_encoder.setCurrentIndex(ei)
+
+        self.stream_rate_control = QComboBox()
+        self.stream_rate_control.addItem("Strict CBR (Recommended — fixes Twitch UNSTABLE)", "cbr")
+        self.stream_rate_control.addItem("VBR (Variable Bitrate)", "vbr")
+        rci = self.stream_rate_control.findData(st.rate_control)
+        if rci >= 0:
+            self.stream_rate_control.setCurrentIndex(rci)
+        self.stream_rate_control.currentIndexChanged.connect(self._update_stream_advisor)
 
         self.stream_preset = QComboBox()
         for p in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium"):
@@ -956,17 +1060,43 @@ class SettingsDialog(QDialog):
         self.stream_keyint.setRange(1, 10)
         self.stream_keyint.setSuffix(" sec")
         self.stream_keyint.setValue(st.keyframe_interval_sec)
+        self.stream_keyint.valueChanged.connect(self._update_stream_advisor)
 
-        self.stream_archive_cb = QCheckBox("Auto-save local recording while streaming (so you can compress for Discord after)")
+        self.stream_low_latency_cb = QCheckBox(
+            "Low-Latency Mode (TCP_NODELAY + instant FLV flush + zerolatency)"
+        )
+        self.stream_low_latency_cb.setChecked(st.low_latency)
+
+        self.stream_auto_reconnect_cb = QCheckBox(
+            "Auto-Reconnect automatically if internet drops (up to 10 retries)"
+        )
+        self.stream_auto_reconnect_cb.setChecked(st.auto_reconnect)
+
+        self.stream_bw_test_cb = QCheckBox(
+            "Twitch Bandwidth Test Mode (?bandwidthtest=true — test stability without going live!)"
+        )
+        self.stream_bw_test_cb.setChecked(st.bandwidth_test_mode)
+
+        self.stream_archive_cb = QCheckBox(
+            "Auto-save local recording while streaming (so you can compress for Discord after)"
+        )
         self.stream_archive_cb.setChecked(st.auto_archive_stream)
 
         form.addRow("Primary Service:", self.stream_service)
+        form.addRow("Twitch Ingest Server:", self.stream_ingest)
         form.addRow("Server URL:", self.stream_url)
         form.addRow("Stream Key:", key_row)
+        form.addRow("Stream Resolution:", self.stream_res_combo)
+        form.addRow("Stream FPS:", self.stream_fps_combo)
         form.addRow("Video Bitrate:", self.stream_vbr)
         form.addRow("Audio Bitrate:", self.stream_abr)
-        form.addRow("Encoder Preset:", self.stream_preset)
+        form.addRow("Video Encoder:", self.stream_encoder)
+        form.addRow("Rate Control:", self.stream_rate_control)
+        form.addRow("CPU Preset:", self.stream_preset)
         form.addRow("Keyframe Interval:", self.stream_keyint)
+        form.addRow("", self.stream_low_latency_cb)
+        form.addRow("", self.stream_auto_reconnect_cb)
+        form.addRow("", self.stream_bw_test_cb)
         form.addRow("", self.stream_archive_cb)
         lay.addLayout(form)
 
@@ -974,7 +1104,7 @@ class SettingsDialog(QDialog):
         multi_box = QGroupBox("Multi-RTMP Restreaming (Stream to YouTube + Twitch + Kick simultaneously)")
         m_lay = QVBoxLayout(multi_box)
         self.extra_list = QListWidget()
-        self.extra_list.setMaximumHeight(110)
+        self.extra_list.setMaximumHeight(96)
         m_lay.addWidget(self.extra_list)
 
         m_btns = QHBoxLayout()
@@ -987,8 +1117,146 @@ class SettingsDialog(QDialog):
         m_btns.addStretch(1)
         m_lay.addLayout(m_btns)
         lay.addWidget(multi_box)
+
+        scroll.setWidget(tab)
+        outer_lay.addWidget(scroll)
         self._refresh_extra_dests()
-        self.tabs.addTab(tab, "Stream & Multi-RTMP")
+        self._sync_twitch_ingest_visibility()
+        self._update_stream_advisor()
+        self.tabs.addTab(outer, "Stream & Multi-RTMP")
+
+    def _sync_twitch_ingest_visibility(self) -> None:
+        is_twitch = "twitch" in self.stream_service.currentText().lower()
+        self.stream_ingest.setEnabled(is_twitch)
+        self.stream_bw_test_cb.setEnabled(is_twitch)
+
+    def _on_stream_service_changed(self, svc: str) -> None:
+        if svc in STREAM_SERVICES:
+            self.stream_url.setText(STREAM_SERVICES[svc])
+        self._sync_twitch_ingest_visibility()
+        self._update_stream_advisor()
+
+    def _on_twitch_ingest_changed(self) -> None:
+        url = self.stream_ingest.currentData()
+        if url and "twitch" in self.stream_service.currentText().lower():
+            self.stream_url.setText(str(url))
+
+    def _on_stream_preset_selected(self) -> None:
+        key = str(self.stream_profile_combo.currentData() or "")
+        cfg = STREAM_PRESETS.get(key)
+        if not cfg:
+            return
+        ri = self.stream_res_combo.findData(f"{int(cfg['width'])}x{int(cfg['height'])}")
+        if ri >= 0:
+            self.stream_res_combo.setCurrentIndex(ri)
+        fi = self.stream_fps_combo.findData(int(cfg["fps"]))
+        if fi >= 0:
+            self.stream_fps_combo.setCurrentIndex(fi)
+        self.stream_vbr.setValue(int(cfg["video_bitrate_kbps"]))
+        ai = self.stream_abr.findData(int(cfg["audio_bitrate_kbps"]))
+        if ai >= 0:
+            self.stream_abr.setCurrentIndex(ai)
+        self.stream_keyint.setValue(int(cfg["keyframe_interval_sec"]))
+        self.stream_preset.setCurrentText(str(cfg["preset"]))
+        rci = self.stream_rate_control.findData(str(cfg["rate_control"]))
+        if rci >= 0:
+            self.stream_rate_control.setCurrentIndex(rci)
+        self.stream_low_latency_cb.setChecked(bool(cfg["low_latency"]))
+        self._update_stream_advisor()
+
+    def _parse_stream_res_combo(self) -> Tuple[int, int]:
+        raw = str(self.stream_res_combo.currentData() or "0x0")
+        try:
+            ws, hs = raw.split("x", 1)
+            return int(ws), int(hs)
+        except Exception:
+            return 0, 0
+
+    def _update_stream_advisor(self) -> None:
+        w, h = self._parse_stream_res_combo()
+        if w <= 0 or h <= 0:
+            w, h = min(1920, self.project.video.output_width), min(1080, self.project.video.output_height)
+        fps = int(self.stream_fps_combo.currentData() or 0) or min(60, self.project.video.fps)
+        severity, msg = advise_bitrate(
+            bitrate_kbps=self.stream_vbr.value(),
+            width=w,
+            height=h,
+            fps=fps,
+            service=self.stream_service.currentText(),
+            keyframe_sec=self.stream_keyint.value(),
+            rate_control=str(self.stream_rate_control.currentData() or "cbr"),
+        )
+        styles = {
+            "ok": "background-color: #0f2a1d; color: #4ade80; border: 1px solid #1f5c3a;",
+            "warn": "background-color: #2f230e; color: #fbbf24; border: 1px solid #6b4e16;",
+            "danger": "background-color: #361318; color: #f87171; border: 1px solid #7f1d1d;",
+        }
+        prefix = {"ok": "✓ ", "warn": "⚠ ", "danger": "⛔ "}.get(severity, "")
+        self.stream_advisor_lbl.setText(f"{prefix}{msg}")
+        self.stream_advisor_lbl.setStyleSheet(
+            f"{styles.get(severity, styles['ok'])} padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;"
+        )
+
+    def _run_stream_auto_optimize(self) -> None:
+        if self._stream_opt_worker is not None and self._stream_opt_worker.isRunning():
+            return
+        svc = self.stream_service.currentText()
+        self.btn_auto_optimize.setEnabled(False)
+        self.btn_auto_optimize.setText("⏳ Testing upload & ingest ping...")
+        self.stream_advisor_lbl.setText("Running upload speed test & pinging regional Twitch servers (~3–5 sec)...")
+
+        class _OptThread(QThread):
+            finished_report = pyqtSignal(object)
+
+            def run(self_inner) -> None:
+                self_inner.finished_report.emit(run_stream_optimizer(service=svc, timeout=5.0))
+
+        worker = _OptThread(self)
+        self._stream_opt_worker = worker
+
+        def _on_done(report) -> None:
+            self.btn_auto_optimize.setEnabled(True)
+            self.btn_auto_optimize.setText("⚡ Auto-Optimize (Speed & Ping Test)")
+            rec = report.recommendation
+            pi = self.stream_profile_combo.findData(rec.preset_key)
+            if pi >= 0:
+                self.stream_profile_combo.setCurrentIndex(pi)
+            self.stream_vbr.setValue(int(rec.video_bitrate_kbps))
+            self.stream_keyint.setValue(int(rec.keyframe_interval_sec))
+            rci = self.stream_rate_control.findData("cbr")
+            if rci >= 0:
+                self.stream_rate_control.setCurrentIndex(rci)
+            self.stream_low_latency_cb.setChecked(True)
+            self.stream_auto_reconnect_cb.setChecked(True)
+
+            # Update Twitch ingest dropdown with live ping measurements and select fastest!
+            if "twitch" in self.stream_service.currentText().lower() and report.all_ingests:
+                self.stream_ingest.blockSignals(True)
+                self.stream_ingest.clear()
+                for res in report.all_ingests:
+                    ping_lbl = f"{res.ping_ms:.0f} ms" if res.reachable and res.ping_ms is not None else "unreachable"
+                    self.stream_ingest.addItem(f"{res.name}  [{ping_lbl}]", res.url)
+                if report.best_ingest is not None:
+                    bi = self.stream_ingest.findData(report.best_ingest.url)
+                    if bi >= 0:
+                        self.stream_ingest.setCurrentIndex(bi)
+                    self.stream_url.setText(report.best_ingest.url)
+                self.stream_ingest.blockSignals(False)
+
+            self.stream_advisor_lbl.setText(f"⚡ {report.summary}")
+            self.stream_advisor_lbl.setStyleSheet(
+                "background-color: #0f2a1d; color: #4ade80; border: 1px solid #1f5c3a; "
+                "padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;"
+            )
+
+        worker.finished_report.connect(_on_done)
+        worker.start()
+
+    def done(self, r: int) -> None:
+        w = getattr(self, "_stream_opt_worker", None)
+        if w is not None and w.isRunning():
+            w.wait(3000)
+        super().done(r)
 
     def _refresh_extra_dests(self) -> None:
         self.extra_list.clear()
@@ -1242,11 +1510,19 @@ class SettingsDialog(QDialog):
         st = self.project.stream
         st.service = self.stream_service.currentText()
         st.server_url = self.stream_url.text().strip()
-        st.stream_key = self.stream_key.text().strip()
+        st.stream_key = sanitize_stream_key(self.stream_key.text(), st.server_url)
+        st.stream_profile = str(self.stream_profile_combo.currentData() or "custom")
+        st.stream_width, st.stream_height = self._parse_stream_res_combo()
+        st.stream_fps = int(self.stream_fps_combo.currentData() or 0)
         st.video_bitrate_kbps = self.stream_vbr.value()
         st.audio_bitrate_kbps = int(self.stream_abr.currentData())
+        st.encoder = str(self.stream_encoder.currentData() or "auto")
+        st.rate_control = str(self.stream_rate_control.currentData() or "cbr")
         st.preset = self.stream_preset.currentText()
         st.keyframe_interval_sec = self.stream_keyint.value()
+        st.low_latency = self.stream_low_latency_cb.isChecked()
+        st.auto_reconnect = self.stream_auto_reconnect_cb.isChecked()
+        st.bandwidth_test_mode = self.stream_bw_test_cb.isChecked()
         st.auto_archive_stream = self.stream_archive_cb.isChecked()
         for i, d in enumerate(self._extra_dests):
             item = self.extra_list.item(i)

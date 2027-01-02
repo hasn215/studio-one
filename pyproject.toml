@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "studio-one"
-version = "3.6.0"
-description = "Studio One — DXGI 240 FPS GPU recorder, Chromium Browser Source, Global Hotkeys, 3-Track Audio, 9:16 Shorts Trimmer, 27-Voice STFT Formant Changer, 30 Real Sounds & In-App Updater"
+version = "3.7.0"
+description = "Studio One — Anti-UNSTABLE Strict CBR Broadcaster, Upload Speed & Ingest Optimizer, Auto-Reconnect, DXGI 240 FPS GPU Recorder, Chromium Browser Source, 3-Track Audio, 27-Voice STFT Changer & 30 Real Sounds"
 requires-python = ">=3.10"
 dependencies = [
     "PyQt6>=6.6.0",

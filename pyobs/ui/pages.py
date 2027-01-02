@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -33,7 +34,12 @@ from pyobs.core.clips import (
     set_start_with_windows,
 )
 from pyobs.core.sources import ScreenCaptureSource
-from pyobs.models import QUALITY_MODE_PRESETS, StudioProject
+from pyobs.core.stream_optimizer import (
+    STREAM_PRESETS,
+    apply_stream_preset,
+    run_stream_optimizer,
+)
+from pyobs.models import QUALITY_MODE_PRESETS, StudioProject, sanitize_stream_key
 from pyobs.ui.audio_mixer_widget import AudioMixerWidget
 from pyobs.ui.dialogs import STREAM_SERVICES
 from pyobs.ui.panels import LiveStatsRemotePanel, SoundboardPanel, VoiceChangerPanel
@@ -574,7 +580,7 @@ class AppSettingsPage(QWidget):
         lay.addWidget(disc_card)
 
         # Streaming card
-        st_card = SettingsCard("Live Streaming & Multi-RTMP")
+        st_card = SettingsCard("Live Streaming & Stability (Anti-UNSTABLE Engine)")
         self.svc_combo = QComboBox()
         for sname in STREAM_SERVICES:
             self.svc_combo.addItem(sname)
@@ -582,20 +588,66 @@ class AppSettingsPage(QWidget):
         self.svc_combo.currentTextChanged.connect(self._on_service_changed)
         st_card.add_row("Primary service", self.svc_combo)
 
+        key_wrap = QWidget()
+        key_lay = QHBoxLayout(key_wrap)
+        key_lay.setContentsMargins(0, 0, 0, 0)
+        key_lay.setSpacing(6)
         self.key_edit = QLineEdit(project.stream.stream_key)
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.key_edit.setPlaceholderText("Paste stream key")
-        self.key_edit.setFixedWidth(220)
-        self.key_edit.textChanged.connect(lambda t: setattr(self.project.stream, "stream_key", t.strip()))
-        st_card.add_row("Stream key", self.key_edit)
+        self.key_edit.setFixedWidth(190)
+        self.key_edit.textChanged.connect(
+            lambda t: setattr(self.project.stream, "stream_key", sanitize_stream_key(t, self.project.stream.server_url))
+        )
+        self.key_show_btn = QPushButton("Show")
+        self.key_show_btn.setCheckable(True)
+        self.key_show_btn.setFixedWidth(56)
+        self.key_show_btn.toggled.connect(
+            lambda c: (
+                self.key_edit.setEchoMode(QLineEdit.EchoMode.Normal if c else QLineEdit.EchoMode.Password),
+                self.key_show_btn.setText("Hide" if c else "Show"),
+            )
+        )
+        key_lay.addWidget(self.key_edit)
+        key_lay.addWidget(self.key_show_btn)
+        st_card.add_row("Stream key", key_wrap)
+
+        self.stream_preset_combo = QComboBox()
+        for pkey, pcfg in STREAM_PRESETS.items():
+            self.stream_preset_combo.addItem(pcfg["label"], pkey)
+        self.stream_preset_combo.addItem("Custom Settings", "custom")
+        sp_idx = self.stream_preset_combo.findData(project.stream.stream_profile)
+        self.stream_preset_combo.setCurrentIndex(sp_idx if sp_idx >= 0 else self.stream_preset_combo.count() - 1)
+        self.stream_preset_combo.currentIndexChanged.connect(self._on_stream_preset_changed)
+        st_card.add_row("Recommended preset", self.stream_preset_combo, "1-click safe Twitch / YouTube / Kick CBR profile")
+
+        self.stream_vbr_spin = QSpinBox()
+        self.stream_vbr_spin.setRange(800, 30000)
+        self.stream_vbr_spin.setSingleStep(250)
+        self.stream_vbr_spin.setSuffix(" kbps")
+        self.stream_vbr_spin.setValue(project.stream.video_bitrate_kbps)
+        self.stream_vbr_spin.valueChanged.connect(lambda v: setattr(self.project.stream, "video_bitrate_kbps", int(v)))
+        st_card.add_row("Stream bitrate (CBR)", self.stream_vbr_spin, "Twitch recommended max: 4500–6000 kbps CBR")
+
+        self.auto_opt_stream_btn = QPushButton("⚡ Auto-Optimize (Speed & Ping Test)")
+        self.auto_opt_stream_btn.clicked.connect(self._run_stream_optimize)
+        st_card.add_row(
+            "Connection optimizer",
+            self.auto_opt_stream_btn,
+            "Tests your real upload speed & picks the lowest-ping Twitch ingest server",
+        )
+
+        self.reconnect_toggle = ToggleSwitch(project.stream.auto_reconnect)
+        self.reconnect_toggle.toggled.connect(lambda v: setattr(self.project.stream, "auto_reconnect", v))
+        st_card.add_row("Auto-Reconnect on drop", self.reconnect_toggle, "Automatically recovers your live stream if internet hiccups")
 
         self.arch_toggle = ToggleSwitch(project.stream.auto_archive_stream)
         self.arch_toggle.toggled.connect(lambda v: setattr(self.project.stream, "auto_archive_stream", v))
         st_card.add_row("Save local copy when streaming", self.arch_toggle, "Lets you compress or trim your stream right after ending")
 
-        adv_btn = QPushButton("Multi-RTMP & Advanced Stream Settings...")
+        adv_btn = QPushButton("Multi-RTMP, Ingest Server & Advanced Settings...")
         adv_btn.clicked.connect(self.open_advanced_stream_requested.emit)
-        st_card.add_row("Extra destinations", adv_btn, "Stream to Twitch + YouTube + Kick simultaneously")
+        st_card.add_row("Advanced streaming", adv_btn, "Ingest server picker, Bandwidth Test mode, Multi-RTMP & Encoder")
         lay.addWidget(st_card)
 
         # Performance card
@@ -668,6 +720,19 @@ class AppSettingsPage(QWidget):
         self.key_edit.setText(st.stream_key)
         self.key_edit.blockSignals(False)
 
+        self.stream_preset_combo.blockSignals(True)
+        pi = self.stream_preset_combo.findData(st.stream_profile)
+        self.stream_preset_combo.setCurrentIndex(pi if pi >= 0 else self.stream_preset_combo.count() - 1)
+        self.stream_preset_combo.blockSignals(False)
+
+        self.stream_vbr_spin.blockSignals(True)
+        self.stream_vbr_spin.setValue(st.video_bitrate_kbps)
+        self.stream_vbr_spin.blockSignals(False)
+
+        self.reconnect_toggle.blockSignals(True)
+        self.reconnect_toggle.setChecked(st.auto_reconnect)
+        self.reconnect_toggle.blockSignals(False)
+
         self.arch_toggle.blockSignals(True)
         self.arch_toggle.setChecked(st.auto_archive_stream)
         self.arch_toggle.blockSignals(False)
@@ -702,6 +767,51 @@ class AppSettingsPage(QWidget):
         self.project.stream.service = svc
         if svc in STREAM_SERVICES:
             self.project.stream.server_url = STREAM_SERVICES[svc]
+
+    def _on_stream_preset_changed(self) -> None:
+        key = str(self.stream_preset_combo.currentData() or "")
+        if apply_stream_preset(self.project.stream, key):
+            self.stream_vbr_spin.blockSignals(True)
+            self.stream_vbr_spin.setValue(self.project.stream.video_bitrate_kbps)
+            self.stream_vbr_spin.blockSignals(False)
+            self.status_message.emit(f"Applied stream preset: {STREAM_PRESETS[key]['label']}")
+            self.settings_changed.emit()
+
+    def _run_stream_optimize(self) -> None:
+        from PyQt6.QtCore import QThread, pyqtSignal
+
+        svc = self.project.stream.service
+        self.auto_opt_stream_btn.setEnabled(False)
+        self.auto_opt_stream_btn.setText("⏳ Testing speed & ping...")
+        self.status_message.emit("Running upload speed test & pinging regional Twitch servers...")
+
+        class _StreamOptWorker(QThread):
+            done = pyqtSignal(object)
+
+            def run(self_inner) -> None:
+                self_inner.done.emit(run_stream_optimizer(service=svc, timeout=5.0))
+
+        worker = _StreamOptWorker(self)
+        self._stream_opt_worker = worker
+
+        def _done(report) -> None:
+            self.auto_opt_stream_btn.setEnabled(True)
+            self.auto_opt_stream_btn.setText("⚡ Auto-Optimize (Speed & Ping Test)")
+            rec = report.recommendation
+            apply_stream_preset(self.project.stream, rec.preset_key)
+            self.project.stream.video_bitrate_kbps = int(rec.video_bitrate_kbps)
+            self.project.stream.rate_control = "cbr"
+            self.project.stream.low_latency = True
+            self.project.stream.auto_reconnect = True
+            if "twitch" in self.project.stream.service.lower() and report.best_ingest is not None:
+                self.project.stream.server_url = report.best_ingest.url
+            self.sync_from_project()
+            self.status_message.emit(f"⚡ {report.summary}")
+            self.settings_changed.emit()
+
+        worker.done.connect(_done)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
 
     def _run_optimize(self) -> None:
         ans = QMessageBox.question(
@@ -766,7 +876,7 @@ class AppSettingsPage(QWidget):
         worker.start()
 
     def shutdown(self) -> None:
-        for attr in ("_upd_worker", "_opt_worker"):
+        for attr in ("_upd_worker", "_opt_worker", "_stream_opt_worker"):
             w = getattr(self, attr, None)
             try:
                 if w is not None and w.isRunning():
